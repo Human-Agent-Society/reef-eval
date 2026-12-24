@@ -51,6 +51,8 @@ from pathlib import Path
 CORPUS = (Path(__file__).parent / "corpus.txt").read_text()
 TIMEOUT_SEC = 15
 MAX_DECOMPRESSOR_BYTES = 100_000
+# The most one file the decompressor writes may hold, its output included.
+MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
 
 # The user submitted code runs as. A uid of its own, used by nothing else in
@@ -119,7 +121,13 @@ def _install_filter(audit_arch, blocked, x86):
     if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(program), 0, 0):
         raise OSError(ctypes.get_errno(), "PR_SET_SECCOMP")
 
-program, audit_arch, blocked, x86 = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+program, max_output = sys.argv[1], int(sys.argv[2])
+audit_arch, blocked, x86 = sys.argv[3], sys.argv[4], sys.argv[5]
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_FSIZE, (max_output, max_output))
+except (ImportError, ValueError, OSError):
+    pass  # no such limit on this system
 if audit_arch:
     try:
         _install_filter(
@@ -128,7 +136,7 @@ if audit_arch:
     except Exception as error:
         sys.stderr.write(f"sandbox unavailable: {error!r}\\n")
         sys.exit(97)
-del _install_filter, audit_arch, blocked, x86
+del _install_filter, audit_arch, blocked, x86, max_output
 
 import runpy
 sys.argv = [program]
@@ -217,27 +225,46 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
             # directory that is about to be deleted.
             "env": {"PATH": os.defpath, "HOME": cwd, "TMPDIR": cwd},
         }
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _RUNNER, str(program), *filter_arguments],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        cwd=cwd,
-        start_new_session=True,
-        **as_user,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=TIMEOUT_SEC)
-        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
-    finally:
-        # Its process group first (all that an ordinary user can reach),
-        # then, as root, everything else the sandbox user has.
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        if as_user:
-            _kill_sandbox_processes()
-            _delete_sandbox_files()
-        proc.communicate()
+    # Output goes to files, not pipes: reading a pipe to its end means
+    # waiting for every process that inherited it, and a detached child the
+    # cleanup below cannot reach (there is no user to switch to when the
+    # grader is not root) would hold the judge in that wait for good.
+    with (
+        tempfile.TemporaryFile("w+", errors="replace") as stdout,
+        tempfile.TemporaryFile("w+", errors="replace") as stderr,
+    ):
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _RUNNER,
+                str(program),
+                str(MAX_OUTPUT_BYTES),
+                *filter_arguments,
+            ],
+            stdout=stdout,
+            stderr=stderr,
+            cwd=cwd,
+            start_new_session=True,
+            **as_user,
+        )
+        try:
+            proc.wait(timeout=TIMEOUT_SEC)
+        finally:
+            # Its process group first (all that an ordinary user can reach),
+            # then, as root, everything else the sandbox user has.
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            if as_user:
+                _kill_sandbox_processes()
+                _delete_sandbox_files()
+            proc.wait()
+        stdout.seek(0)
+        stderr.seek(0)
+        # One character past the corpus is enough to know it is not the corpus.
+        return subprocess.CompletedProcess(
+            proc.args, proc.returncode, stdout.read(len(CORPUS) + 1), stderr.read(2000)
+        )
 
 
 def _delete_reference_copies() -> None:

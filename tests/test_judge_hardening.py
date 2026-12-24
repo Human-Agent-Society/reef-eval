@@ -403,6 +403,38 @@ def remove_shm(key: int) -> None:
         libc.shmctl(segment, 0, None)  # IPC_RMID
 
 
+def test_a_detached_child_cannot_hold_the_judge_in_cleanup(compression_judge):
+    """A decompressor that runs out its time, having left a child in another
+    session with its output still open. Root or not, grading must end at the
+    time limit: every later submission and the final grade wait behind it."""
+    judge, _ = compression_judge
+    judge.score.__globals__["TIMEOUT_SEC"] = 1
+    holder = (
+        "import os, time\n"
+        "if os.fork() == 0:\n"
+        "    os.setsid()\n"
+        "    time.sleep(8)\n"
+        "    os._exit(0)\n"
+        "while True:\n"
+        "    pass\n"
+    )
+    started = time.monotonic()
+    result = _submit(judge, holder)
+    assert time.monotonic() - started < 5
+    assert result["score"] == 0.0
+    assert "exceeded" in result["reason"]
+
+
+def test_a_decompressor_cannot_fill_the_disk_with_output(compression_judge):
+    judge, _ = compression_judge
+    judge.score.__globals__["MAX_OUTPUT_BYTES"] = 1024 * 1024
+    flood = "import sys\nwhile True:\n    sys.stdout.write('x' * 65536)\n"
+    started = time.monotonic()
+    result = _submit(judge, flood)
+    assert time.monotonic() - started < 10
+    assert result["score"] == 0.0
+
+
 def test_the_sandbox_leaves_honest_submissions_alone(compression_judge):
     """Root or not, the reference solution still scores what it scored."""
     judge, _ = compression_judge
