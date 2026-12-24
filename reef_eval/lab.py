@@ -168,7 +168,7 @@ class Lab:
             # row land together or not at all. Trace rows a crashed run left
             # behind (stores written before this was atomic) are cleared in
             # the same step, so the trace is never double-recorded.
-            self.store.put_many([*trace_rows, row], clear_prefix=f"{key}#")
+            self.store.put_many([*trace_rows, row], clear_traces_of=key)
             logger.info("done %s: %s", key, row.rewards or result.error or "no reward")
             in_flight.set_result(row)
             return row
