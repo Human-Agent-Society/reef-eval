@@ -27,9 +27,10 @@ import hmac
 import json
 import os
 import secrets
-import stat
 from pathlib import Path
 from typing import Any
+
+from reef_eval.trialfiles import UnreadableFile, read_regular_file
 
 KEY_VARIABLE = "REEF_EVAL_JUDGE_KEY"
 """The environment variable a task's docker-compose.yaml passes to its judge
@@ -105,26 +106,6 @@ def is_signed_task(task_dir: Path) -> bool:
         return False
 
 
-def _read_regular_file(path: Path) -> bytes:
-    """The bytes of *path*, if it is an ordinary file of a sane size.
-
-    The agent's container decides what is at this path. A symlink there
-    would be followed on the host (to ``/dev/zero``, say, which never ends),
-    and a FIFO would block the read for good, so neither is opened: the link
-    is refused, and the file is opened without blocking and checked to be a
-    regular file before a bounded read.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    descriptor = os.open(path, flags)
-    with os.fdopen(descriptor, "rb") as file:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise UntrustedResult(f"{FINAL_FILE} is not a regular file")
-        data = file.read(MAX_FINAL_BYTES + 1)
-    if len(data) > MAX_FINAL_BYTES:
-        raise UntrustedResult(f"{FINAL_FILE} is too large to be a result")
-    return data
-
-
 def read_final(
     verifier_dir: Path,
     key: str,
@@ -146,7 +127,11 @@ def read_final(
     exception.
     """
     try:
-        result = json.loads(_read_regular_file(verifier_dir / FINAL_FILE))
+        result = json.loads(
+            read_regular_file(verifier_dir / FINAL_FILE, limit=MAX_FINAL_BYTES)
+        )
+    except UnreadableFile as error:
+        raise UntrustedResult(str(error)) from error
     except OSError as error:
         raise UntrustedResult(f"no {FINAL_FILE} from the verifier") from error
     except (ValueError, RecursionError) as error:
