@@ -102,11 +102,18 @@ DEFAULT_MAX_SUBMISSION_BYTES = 64 * 1024 * 1024
 SIGNING_KEY = os.environ.pop("JUDGE_SIGNING_KEY", "")
 
 
+SEAL_BLOCK = 1024
+
+
 def seal(secret: dict, key: str, nonce: bytes) -> str:
     """Encrypt *secret* under *key*, as hex: the JSON text XORed with a
     keystream of HMAC-SHA256 blocks over the nonce and a counter. The
     signature over the whole result is what authenticates it."""
     text = json.dumps(secret, sort_keys=True, separators=(",", ":")).encode()
+    # Padded with spaces to a whole number of blocks, so the length of what
+    # is sealed says nothing about the grade inside (a 0.0 is shorter than a
+    # 17-digit float). JSON ignores the trailing spaces when it is opened.
+    text = text.ljust(-(-len(text) // SEAL_BLOCK) * SEAL_BLOCK)
     stream_key = hmac.new(key.encode(), b"seal", hashlib.sha256).digest()
     stream = b""
     counter = 0

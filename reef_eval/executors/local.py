@@ -120,15 +120,21 @@ class LocalExecutor:
         )
 
 
+_JUDGE_KEYS = {signing.KEY_VARIABLE, "JUDGE_SIGNING_KEY"}
+
+
 def _environment() -> dict[str, str]:
     """This process's environment, for a process started on its behalf.
 
-    Without the judge signing key. A Harbor episode in the same process puts
-    that key in the environment for Compose to read, and a local agent
-    command that inherited it could sign any result it liked for the
-    container episodes that follow.
+    Without the judge signing key, under either of its names. A Harbor
+    episode in the same process puts that key in the environment for Compose
+    to read, and a local agent command that inherited it could sign any
+    result it liked for the container episodes that follow. A local judge
+    that inherited it would sign and seal its reply, and this executor reads
+    that reply directly: it would record the session score in place of the
+    final grade.
     """
-    return {k: v for k, v in os.environ.items() if k != signing.KEY_VARIABLE}
+    return {k: v for k, v in os.environ.items() if k not in _JUDGE_KEYS}
 
 
 def _run_command(
@@ -208,7 +214,12 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 def _start_judge(
-    judge_dir: Path, data_dir: Path, log: Path, attempts: int = 3
+    judge_dir: Path,
+    data_dir: Path,
+    log: Path,
+    attempts: int = 3,
+    *,
+    signing_key: str | None = None,
 ) -> tuple[subprocess.Popen, str, str]:
     """Start the judge and wait for both its ports, retrying a lost race.
 
@@ -229,6 +240,9 @@ def _start_judge(
                     "VERIFIER_PORT": str(verifier_port),
                     "JUDGE_DIR": str(judge_dir),
                     "DATA_DIR": str(data_dir),
+                    # Only on request (the test suite): a local judge does
+                    # not sign, since nothing here would check it.
+                    **({"JUDGE_SIGNING_KEY": signing_key} if signing_key else {}),
                 },
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,

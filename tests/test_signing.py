@@ -214,10 +214,12 @@ def _final_from(judge_url_pair):
 def test_a_judge_given_a_key_signs_what_the_verifier_saves(tmp_path, monkeypatch):
     """The whole path short of Docker: a real judge with the key, the
     template verifier's own finalize(), and the host's check."""
-    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
     started = time.time()
     proc, agent_url, verifier_url = _start_judge(
-        TEMPLATE / "environment", tmp_path / "data", tmp_path / "judge.log"
+        TEMPLATE / "environment",
+        tmp_path / "data",
+        tmp_path / "judge.log",
+        signing_key=KEY,
     )
     try:
         urllib.request.urlopen(
@@ -275,9 +277,8 @@ def test_the_key_does_not_stay_in_the_judges_environment(tmp_path, monkeypatch):
         "    leaked = 'JUDGE_SIGNING_KEY' in os.environ\n"
         "    return {'reward': 0.0 if leaked else 1.0, 'reason': str(leaked)}\n"
     )
-    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
     proc, agent_url, _ = _start_judge(
-        judge_dir, tmp_path / "data", tmp_path / "judge.log"
+        judge_dir, tmp_path / "data", tmp_path / "judge.log", signing_key=KEY
     )
     try:
         request = urllib.request.Request(f"{agent_url}/submit", data=b"{}")
@@ -317,9 +318,16 @@ def _judge_function(name: str):
     """One function out of the judge's source, without starting a judge."""
     source = (TEMPLATE / "environment" / "judge_server.py").read_text()
     start = source.index(f"def {name}(")
+    # Its module-level constants come along; the function may use them.
+    constants = "\n".join(
+        line for line in source.splitlines() if line.startswith("SEAL_BLOCK = ")
+    )
     namespace: dict = {}
     exec(
-        "import hashlib, hmac, json\n" + source[start : source.index("\n\n\n", start)],
+        "import hashlib, hmac, json\n"
+        + constants
+        + "\n"
+        + source[start : source.index("\n\n\n", start)],
         namespace,
     )
     return namespace[name]
@@ -348,10 +356,12 @@ def test_an_agent_that_reaches_the_verifier_port_does_not_see_the_final_grade(
     judge as a host, not port by port). With hidden tests in final.py, what
     comes back in the clear must be only its session score; the final grade
     is for the host."""
-    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
     started = time.time()
     proc, agent_url, verifier_url = _start_judge(
-        SYMBOLIC / "environment", tmp_path / "data", tmp_path / "judge.log"
+        SYMBOLIC / "environment",
+        tmp_path / "data",
+        tmp_path / "judge.log",
+        signing_key=KEY,
     )
     try:
         request = urllib.request.Request(
@@ -404,3 +414,43 @@ def test_a_sealed_part_that_was_swapped_or_cut_is_refused(tmp_path):
     cut["signature"] = signing.sign(cut, KEY)
     with pytest.raises(signing.UntrustedResult, match="sealed"):
         signing.read_final(write(tmp_path, cut), KEY, 990.0, 1010.0)
+
+
+def test_the_length_of_the_sealed_part_says_nothing_about_the_grade():
+    """A 0.0 is three characters and a full float is nineteen. Unpadded, the
+    agent could tell them apart by the size of what it cannot read."""
+    seal = _judge_function("seal")
+    nonce = bytes(16)
+    lengths = {
+        len(seal({"reward": reward, "reason": reason}, KEY, nonce))
+        for reward in (0.0, 1.0, 0.6098616044633652)
+        for reason in ("", "ok", "x" * 300)
+    }
+    assert len(lengths) == 1
+    long = seal({"reward": 0.5, "reason": "y" * 3000}, KEY, nonce)
+    assert len(long) % 2048 == 0  # hex of whole 1024-byte blocks
+    assert signing.unseal(long, KEY, nonce)["reason"] == "y" * 3000
+
+
+async def test_a_local_run_records_the_final_grade_even_with_a_key_exported(
+    tmp_path, monkeypatch
+):
+    """The local executor reads the judge's reply itself. If its judge
+    inherited a signing key it would seal the final grade, and the row would
+    hold the session score instead."""
+    from reef_eval import Lab
+    from reef_eval.executors import LocalExecutor
+
+    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
+    monkeypatch.setenv(signing.KEY_VARIABLE, KEY)
+    hidden = json.loads((SYMBOLIC / "tests" / "grader_tests.json").read_text())[
+        "final_cases"
+    ][0]["reward"]
+    submit = (
+        'python3 -c "import os, urllib.request; urllib.request.urlopen('
+        "urllib.request.Request(os.environ['JUDGE_URL'] + '/submit', "
+        'data=b\'{\\"expr\\": \\"0.5 * x\\"}\'), timeout=10)"'
+    )
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    row = await lab.run(str(SYMBOLIC), {"command": submit, "override_timeout_sec": 20})
+    assert row.rewards["reward"] == pytest.approx(hidden)
