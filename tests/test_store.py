@@ -187,3 +187,18 @@ def test_a_failed_delete_leaves_nothing_pending(store):
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         store.delete_prefix("e1#")
     assert store.get("e1#t0") is not None  # the delete did not half-happen
+
+
+def test_delete_episode_removes_one_episode_and_only_that_one(store):
+    """Keys that begin alike are different episodes. The documented way to
+    run one again used delete_prefix(key), which took its neighbours too."""
+    for key in ("run1", "run10", "run1-b"):
+        store.put(row(key=key))
+        store.put(row(key=f"{key}#t0", kind="trace"))
+        store.put(row(key=f"{key}#t1", kind="trace"))
+
+    assert store.delete_episode("run1") == 3
+
+    left = sorted(store.df()["key"])
+    assert left == ["run1-b", "run1-b#t0", "run1-b#t1", "run10", "run10#t0", "run10#t1"]
+    assert store.delete_episode("run1") == 0  # already gone: nothing to do
