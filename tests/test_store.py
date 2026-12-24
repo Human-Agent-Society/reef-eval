@@ -84,3 +84,40 @@ def test_delete_prefix(store):
     assert store.delete_prefix("e1#") == 2
     assert store.get("e1") is not None and store.get("e2") is not None
     assert store.get("e1#t0") is None
+
+
+def test_delete_prefix_matches_literally(store):
+    """Keys are user-supplied (stream names, explicit keys), so glob
+    characters in one must not reach another episode's rows."""
+    store.put(row(key="a1#t0", kind="trace"))
+    store.put(row(key="a[1]#t0", kind="trace"))
+    store.put(row(key="a*#t0", kind="trace"))
+    assert store.delete_prefix("a[1]#") == 1
+    assert store.delete_prefix("a*#") == 1
+    assert store.get("a1#t0") is not None
+
+
+def test_put_many_is_all_or_nothing(store):
+    store.put(row(key="e1#t1", kind="trace"))
+    with pytest.raises(Exception, match="UNIQUE"):
+        store.put_many([row(key="e1#t0", kind="trace"), row(key="e1#t1", kind="trace")])
+    assert store.get("e1#t0") is None  # the batch's first row rolled back
+    store.put(row(key="e2"))  # the connection is still usable
+
+
+def test_put_many_clears_a_prefix_in_the_same_transaction(store):
+    store.put(row(key="e1#t0", kind="trace", rewards={"score": 0.1}))
+    store.put_many(
+        [row(key="e1#t0", kind="trace", rewards={"score": 0.9}), row(key="e1")],
+        clear_prefix="e1#",
+    )
+    assert store.get("e1#t0").rewards == {"score": 0.9}
+    assert store.get("e1") is not None
+
+
+def test_a_failed_put_many_keeps_what_it_would_have_cleared(store):
+    store.put(row(key="e1#stale", kind="trace"))
+    store.put(row(key="e1"))
+    with pytest.raises(Exception, match="UNIQUE"):
+        store.put_many([row(key="e1")], clear_prefix="e1#")
+    assert store.get("e1#stale") is not None

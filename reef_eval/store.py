@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 
 import pandas as pd
@@ -54,20 +55,42 @@ class Store:
     def put(self, row: Row) -> None:
         """Insert a row. Raises on a duplicate key: callers are expected to
         check ``get()`` first, and a violated assumption should be loud."""
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO results (key, kind, task, tags, rewards, uri, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    row.key,
-                    row.kind,
-                    row.task,
-                    json.dumps(row.tags, sort_keys=True),
-                    json.dumps(row.rewards, sort_keys=True),
-                    row.uri,
-                    row.created_at,
-                ),
+        self.put_many([row])
+
+    def put_many(self, rows: Iterable[Row], *, clear_prefix: str | None = None) -> None:
+        """Insert *rows* in one transaction: all of them land, or none do.
+
+        An episode is its trace rows plus its episode row, and writing them
+        together means a crash can never leave half an episode behind. It is
+        also one commit instead of one per row. ``clear_prefix`` first removes
+        rows whose key starts with it, in the same transaction (see
+        :meth:`delete_prefix`). Raises on a duplicate key, storing nothing.
+        """
+        params = [
+            (
+                row.key,
+                row.kind,
+                row.task,
+                json.dumps(row.tags, sort_keys=True),
+                json.dumps(row.rewards, sort_keys=True),
+                row.uri,
+                row.created_at,
             )
+            for row in rows
+        ]
+        with self._lock:
+            try:
+                if clear_prefix is not None:
+                    self._delete_prefix(clear_prefix)
+                self._conn.executemany(
+                    "INSERT INTO results"
+                    " (key, kind, task, tags, rewards, uri, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params,
+                )
+            except BaseException:
+                self._conn.rollback()
+                raise
             self._conn.commit()
 
     def get(self, key: str) -> Row | None:
@@ -84,14 +107,34 @@ class Store:
         """Remove rows whose key starts with *key_prefix*.
 
         The one sanctioned mutation: clearing a partially-written episode
-        (its trace rows) before a retry.
+        (its trace rows) before a retry. The prefix is matched literally, so
+        a key containing ``*``, ``?`` or ``[`` clears its own rows and no
+        other episode's.
         """
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM results WHERE key GLOB ?", (key_prefix + "*",)
-            )
+            count = self._delete_prefix(key_prefix)
             self._conn.commit()
-            return cur.rowcount
+            return count
+
+    def _delete_prefix(self, key_prefix: str) -> int:
+        """The delete itself, without locking or committing."""
+        if not key_prefix:
+            return self._conn.execute("DELETE FROM results").rowcount
+        # A literal prefix is the key range [prefix, prefix-with-last-char+1),
+        # which the primary-key index answers directly. Keys compare by code
+        # point, so bumping the last character gives the exclusive upper end.
+        last = ord(key_prefix[-1])
+        if last >= 0x10FFFF:  # no next character: compare the prefix itself
+            cur = self._conn.execute(
+                "DELETE FROM results WHERE substr(key, 1, ?) = ?",
+                (len(key_prefix), key_prefix),
+            )
+        else:
+            cur = self._conn.execute(
+                "DELETE FROM results WHERE key >= ? AND key < ?",
+                (key_prefix, key_prefix[:-1] + chr(last + 1)),
+            )
+        return cur.rowcount
 
     def df(self, kind: str | None = None) -> pd.DataFrame:
         """All rows as a DataFrame with tags and rewards expanded to columns.
@@ -104,10 +147,14 @@ class Store:
           ``uri``, ``created_at``) becomes ``tag_<name>``;
         - a reward named like a base or tag column becomes ``reward_<name>``.
         """
-        with self._lock:
-            raw = pd.read_sql_query("SELECT * FROM results", self._conn)
+        # Filter in SQL: a store is mostly trace rows, and loading them all to
+        # keep the episode rows costs the JSON decode of every one of them.
+        query = "SELECT * FROM results"
+        params: tuple[str, ...] = ()
         if kind is not None:
-            raw = raw[raw["kind"] == kind].reset_index(drop=True)
+            query, params = query + " WHERE kind = ?", (kind,)
+        with self._lock:
+            raw = pd.read_sql_query(query, self._conn, params=params)
         if raw.empty:
             return raw
 
