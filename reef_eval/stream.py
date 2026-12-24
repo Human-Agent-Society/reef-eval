@@ -20,6 +20,7 @@ Rows land in the Lab's store tagged ``stream`` and ``position``. See
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 from collections.abc import Sequence
@@ -89,7 +90,12 @@ class Stream:
                 rows.append(existing)
                 prev_snap = snap
                 continue
-            self._reset_state(live, prev_snap, init=snapshots / "init")
+            # Copying a state directory is blocking file work, and a large one
+            # takes a while: on a thread, so other streams sharing this event
+            # loop (and their episodes) keep moving meanwhile.
+            await asyncio.to_thread(
+                self._reset_state, live, prev_snap, init=snapshots / "init"
+            )
             logger.info("[%d/%d] %s", position + 1, len(self.tasks), task)
             row = await lab.run(
                 task,
@@ -100,7 +106,7 @@ class Stream:
                 state_dir=str(live),
                 **overrides,
             )
-            _copy_dir(live, snap)
+            await asyncio.to_thread(_copy_dir, live, snap)
             rows.append(row)
             prev_snap = snap
         return rows

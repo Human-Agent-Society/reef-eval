@@ -190,3 +190,39 @@ def test_apply_state_mount_preserves_existing_config():
     assert env_cfg["mounts"] == [
         {"type": "bind", "source": "/host/state", "target": STATE_TARGET}
     ]
+
+
+async def test_snapshot_copies_do_not_stall_the_event_loop(tmp_path, monkeypatch):
+    """Two streams share one event loop. While one copies its state directory
+    the other's episodes must keep moving, so the copy runs on a thread."""
+    import asyncio
+    import time
+
+    from reef_eval import stream as stream_module
+
+    real_copy = stream_module._copy_dir
+
+    def slow_copy(src, dst):
+        time.sleep(0.3)
+        real_copy(src, dst)
+
+    monkeypatch.setattr(stream_module, "_copy_dir", slow_copy)
+
+    beats = 0
+
+    async def heartbeat():
+        nonlocal beats
+        while True:
+            await asyncio.sleep(0.01)
+            beats += 1
+
+    lab = Lab(tmp_path / "lab", executor=learning_executor())
+    beat = asyncio.create_task(heartbeat())
+    try:
+        await Stream("s", ["t/a", "t/b"]).run(lab, AGENT)
+    finally:
+        beat.cancel()
+
+    # The copies alone take over half a second. A loop blocked for all of it
+    # would not have run the heartbeat once.
+    assert beats > 20, f"the loop ran other work only {beats} time(s)"
