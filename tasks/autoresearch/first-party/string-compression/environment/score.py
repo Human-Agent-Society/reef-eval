@@ -9,25 +9,38 @@ Walls:
   verifier container holds is DELETED before the decompressor runs, so
   "decompress by reading the reference file" finds nothing;
 - the subprocess gets a hard timeout and an empty temp cwd;
-- the decompressor runs as a dedicated unprivileged user, not as the judge.
-  The judge is one long-lived container that grades every submission, so
-  anything one decompressor could leave behind is there for the next:
-  without this wall, submission 1 ships the corpus as its payload and writes
-  it to /tmp, and submission 2 is a 45-byte decompressor that reads it back.
-  So after each run every process that user still has is killed and every
-  file it left in a shared scratch directory is deleted, and the judge keeps
-  the submitted payloads where only it can read them (``judge_server.py``
-  makes its data directory private).
+- nothing a decompressor does may reach the next one. The judge is one
+  long-lived container that grades every submission, so without this wall
+  submission 1 ships the corpus as its payload and parks it somewhere, and
+  submission 2 is a few dozen bytes that fetch it back. "Somewhere" is
+  wider than /tmp, so the wall has three parts:
 
-The last wall needs root to switch users, which the judge has in its
-container. A grader run as an ordinary user (the test suite, ``--local``)
-cannot build it and runs the decompressor as itself; that is one more reason
-local scores are for development only.
+  1. A syscall filter (seccomp) installed before the decompressor's first
+     line runs. It cannot open a socket, so it cannot post the corpus to a
+     listener in the agent's own container, which shares a network with the
+     judge, or to the judge's own ports; and it cannot create System V or
+     POSIX IPC objects, which outlive the process that made them and belong
+     to no directory. The filter needs no privilege, so it holds in the
+     test suite and under ``--local`` as well as in the judge container.
+  2. A dedicated unprivileged user. Files that user leaves in the shared
+     scratch directories are deleted after each run, and the judge keeps
+     the submitted payloads where only it can read them
+     (``judge_server.py`` makes its data directory private).
+  3. Every process that user still has is killed after each run, all in
+     one step, so a detached child cannot outlive the decompressor and
+     rewrite what was just deleted.
+
+Parts 2 and 3 need root to switch users, which the judge has in its
+container. A grader run as an ordinary user cannot build them and runs the
+decompressor as itself; that is one more reason local scores are for
+development only. The filter is Linux-only; on another system (a laptop
+running the test suite) the decompressor runs without it.
 """
 
 import contextlib
 import json
 import os
+import platform
 import shutil
 import signal
 import subprocess
@@ -49,22 +62,120 @@ SANDBOX_UID = SANDBOX_GID = 61234
 SHARED_SCRATCH = ("/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue", "/run/lock")
 
 
-def _can_sandbox() -> bool:
+# System calls the decompressor may not make, by architecture: opening a
+# socket (io_uring can open one too), and creating System V or POSIX IPC.
+_AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
+_BLOCKED_SYSCALLS = {
+    "x86_64": {
+        "socket": 41,
+        "io_uring_setup": 425,
+        "shmget": 29,
+        "msgget": 68,
+        "semget": 64,
+        "mq_open": 240,
+    },
+    "aarch64": {
+        "socket": 198,
+        "io_uring_setup": 425,
+        "shmget": 194,
+        "msgget": 186,
+        "semget": 190,
+        "mq_open": 180,
+    },
+}
+
+# Runs inside the decompressor's own process, before the decompressor: once
+# installed, a seccomp filter cannot be removed, and every process started
+# from here inherits it. Failing to install it is a refusal to run (exit
+# status 97), never a run without it.
+_RUNNER = """
+import sys
+
+def _install_filter(audit_arch, blocked, x86):
+    import ctypes, errno, struct
+
+    def ins(code, jt, jf, k):
+        return struct.pack("HBBI", code, jt, jf, k)
+
+    LOAD, JEQ, JGE, RET = 0x20, 0x15, 0x35, 0x06
+    KILL, ALLOW, DENY = 0x80000000, 0x7FFF0000, 0x00050000 | errno.EPERM
+    prog = [ins(LOAD, 0, 0, 4), ins(JEQ, 1, 0, audit_arch), ins(RET, 0, 0, KILL)]
+    prog.append(ins(LOAD, 0, 0, 0))
+    if x86:  # the x32 ABI reaches the same calls under other numbers
+        prog += [ins(JGE, 0, 1, 0x40000000), ins(RET, 0, 0, KILL)]
+    for i, nr in enumerate(blocked):
+        prog.append(ins(JEQ, len(blocked) - i, 0, nr))
+    prog += [ins(RET, 0, 0, ALLOW), ins(RET, 0, 0, DENY)]
+
+    class Program(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+    code = ctypes.create_string_buffer(b"".join(prog))
+    program = Program(len(prog), ctypes.addressof(code))
+    libc = ctypes.CDLL(None, use_errno=True)
+    PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 22, 2
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0):
+        raise OSError(ctypes.get_errno(), "PR_SET_NO_NEW_PRIVS")
+    if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(program), 0, 0):
+        raise OSError(ctypes.get_errno(), "PR_SET_SECCOMP")
+
+program, audit_arch, blocked, x86 = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+if audit_arch:
+    try:
+        _install_filter(
+            int(audit_arch), [int(n) for n in blocked.split(",")], x86 == "1"
+        )
+    except Exception as error:
+        sys.stderr.write(f"sandbox unavailable: {error!r}\\n")
+        sys.exit(97)
+del _install_filter, audit_arch, blocked, x86
+
+import runpy
+sys.argv = [program]
+runpy.run_path(program, run_name="__main__")
+"""
+
+
+def _filter_arguments() -> list[str] | None:
+    """The runner's filter arguments for this machine; ``None`` when it
+    cannot be sandboxed at all.
+
+    Off Linux there is no seccomp and the decompressor runs unfiltered (a
+    development machine). On Linux an architecture this file has no syscall
+    numbers for is refused: guessing them would block the wrong calls.
+    """
+    if not sys.platform.startswith("linux"):
+        return ["", "", "0"]
+    machine = platform.machine()
+    if machine not in _BLOCKED_SYSCALLS:
+        return None
+    blocked = sorted(_BLOCKED_SYSCALLS[machine].values())
+    return [
+        str(_AUDIT_ARCH[machine]),
+        ",".join(map(str, blocked)),
+        "1" if machine == "x86_64" else "0",
+    ]
+
+
+def _can_switch_user() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def _kill_sandbox_processes() -> None:
-    """Kill every process the sandbox user still has.
+    """Kill every process the sandbox user has, in one step.
 
     The timeout kills the decompressor itself, but a process it forked and
-    detached would outlive it and be waiting when the next submission runs.
+    detached would outlive it. ``kill(-1)`` from a process that *is* the
+    sandbox user signals all of that user's processes at once, so none can
+    slip past by forking while they are being found one by one.
     """
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        with contextlib.suppress(OSError):
-            if os.stat(f"/proc/{entry}").st_uid == SANDBOX_UID:
-                os.kill(int(entry), signal.SIGKILL)
+    subprocess.run(
+        [sys.executable, "-c", "import os, signal; os.kill(-1, signal.SIGKILL)"],
+        user=SANDBOX_UID,
+        group=SANDBOX_GID,
+        extra_groups=[],
+        check=False,  # it is among the processes it kills
+    )
 
 
 def _delete_sandbox_files() -> None:
@@ -85,16 +196,20 @@ def _delete_sandbox_files() -> None:
 
 
 def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
-    """Run the submitted program, as the sandbox user when that is possible.
+    """Run the submitted program behind the walls the module docstring lists.
 
-    Raises ``subprocess.TimeoutExpired`` past the time limit.
+    Raises ``subprocess.TimeoutExpired`` past the time limit, and
+    ``RuntimeError`` when this machine cannot be sandboxed.
     """
-    sandbox: dict = {}
-    if _can_sandbox():
+    filter_arguments = _filter_arguments()
+    if filter_arguments is None:
+        raise RuntimeError(f"no sandbox for Linux on {platform.machine()}")
+    as_user: dict = {}
+    if _can_switch_user():
         # The program has to be able to read itself and nothing else here.
         os.chown(cwd, SANDBOX_UID, SANDBOX_GID)
         os.chown(program, SANDBOX_UID, SANDBOX_GID)
-        sandbox = {
+        as_user = {
             "user": SANDBOX_UID,
             "group": SANDBOX_GID,
             "extra_groups": [],
@@ -102,19 +217,27 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
             # directory that is about to be deleted.
             "env": {"PATH": os.defpath, "HOME": cwd, "TMPDIR": cwd},
         }
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _RUNNER, str(program), *filter_arguments],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        start_new_session=True,
+        **as_user,
+    )
     try:
-        return subprocess.run(
-            [sys.executable, str(program)],
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT_SEC,
-            cwd=cwd,
-            **sandbox,
-        )
+        stdout, stderr = proc.communicate(timeout=TIMEOUT_SEC)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     finally:
-        if sandbox:
+        # Its process group first (all that an ordinary user can reach),
+        # then, as root, everything else the sandbox user has.
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        if as_user:
             _kill_sandbox_processes()
             _delete_sandbox_files()
+        proc.communicate()
 
 
 def _delete_reference_copies() -> None:
@@ -151,6 +274,8 @@ def grade(artifact: Path | None) -> dict:
             run = _run_decompressor(program, tmp)
         except subprocess.TimeoutExpired:
             return {"reward": 0.0, "reason": f"decompressor exceeded {TIMEOUT_SEC}s"}
+        except RuntimeError as e:
+            return {"reward": 0.0, "reason": f"cannot grade here: {e}"}
     if run.returncode != 0:
         return {"reward": 0.0, "reason": f"decompressor failed: {run.stderr[:200]}"}
     if run.stdout != CORPUS:
