@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from reef_eval.budget import Budget
+from reef_eval.targets import short_name
 from reef_eval.types import Row, Tags
 
 if TYPE_CHECKING:
@@ -172,8 +173,8 @@ class Stream:
     def _key(self, position: int, task: str, variant: str) -> str:
         """Episode key covering the task list up to this position, so
         appends extend a stream while edits invalidate what follows."""
-        short = task.rstrip("/").split("/")[-1]
-        return f"{self.name}@{position:03d}:{short}:{self._prefix(position, variant)}"
+        name = short_name(task)
+        return f"{self.name}@{position:03d}:{name}:{self._prefix(position, variant)}"
 
     @staticmethod
     def _reset_state(live: Path, prev_snap: Path | None, *, init: Path) -> None:

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from reef_eval import Lab, LocalExecutor
-from reef_eval.executors import _free_ports
+from reef_eval.executors.local import _free_ports
 from reef_eval.types import EpisodeSpec
 
 TEMPLATE = str(Path(__file__).parent.parent / "tasks" / "_template")

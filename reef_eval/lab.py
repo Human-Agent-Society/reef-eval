@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from reef_eval.budget import Budget
 from reef_eval.executors import Executor, HarborExecutor
+from reef_eval.targets import short_name
 from reef_eval.types import EpisodeSpec, Row, Tags
 
 if TYPE_CHECKING:
@@ -266,5 +267,4 @@ class Lab:
                 "overrides": spec.overrides,
             }
         )
-        short_task = spec.task.rstrip("/").split("/")[-1]
-        return f"{short_task}:{digest}"
+        return f"{short_name(spec.task)}:{digest}"

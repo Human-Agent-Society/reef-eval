@@ -53,6 +53,9 @@ include = ["/reef_eval", "/README.md", "/LICENSE"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# Unset, pytest-asyncio warns on every run that its default is changing to
+# this value. No fixture here is async, so the value changes nothing else.
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.mypy]

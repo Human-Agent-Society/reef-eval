@@ -14,6 +14,13 @@ import os
 from pathlib import Path
 
 
+def short_name(task: str) -> str:
+    """A task reference's last component: the task's own name, whether the
+    reference is a directory path (with or without a trailing slash) or a
+    registry id."""
+    return task.rstrip("/").split("/")[-1]
+
+
 def find_tasks_root(tasks_dir: str | Path | None = None) -> Path | None:
     """Locate the tasks catalog: explicit arg → ``$REEF_EVAL_TASKS_DIR`` → ``./tasks``
     → the checkout the reef-eval package itself lives in."""

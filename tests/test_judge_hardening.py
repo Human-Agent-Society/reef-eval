@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from reef_eval.executors import _start_judge
+from reef_eval.executors.local import _start_judge
 
 TASKS = Path(__file__).parent.parent / "tasks"
 TEMPLATE = TASKS / "_template"
