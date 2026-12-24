@@ -91,17 +91,16 @@ class HarborExecutor:
         result = await trial.run()
 
         rewards = result.verifier_result.rewards if result.verifier_result else {}
-        error = (
-            result.exception_info.exception_message
-            if result.exception_info is not None
-            else None
-        )
+        failure = result.exception_info
+        error = failure.exception_message if failure is not None else None
+        error_type = failure.exception_type if failure is not None else None
         trace = tuple(load_trace(trial.paths.trial_dir))
         return EpisodeResult(
             rewards=dict(rewards),
             uri=result.trial_uri,
             trace=trace,
             error=error,
+            error_type=error_type,
             usage=_harbor_usage(result.agent_result, len(trace)),
             agent_exit_code=_agent_exit_code(trial.paths.trial_dir),
         )
