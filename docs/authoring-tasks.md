@@ -92,7 +92,10 @@ row carries `error_type = UntrustedResultError` instead. Keep that line in
 your compose file. `scripts/e2e_cheat.py` runs agents that try the forgery
 against real containers.
 
-Two limits. Signing applies to the local Docker backend, where Compose
+Three limits. Only judge-backed tasks can be signed: a stock Harbor task
+whose tests inspect the agent's container (terminal-bench, cl-bench) has
+no judge, and its reward is still read from that container. Signing
+applies to the local Docker backend, where Compose
 reads the key from reef-eval's own environment; on other backends the
 reward is taken as Harbor reports it. And the agent can still reach the
 verifier port and finalize its own session early, which ends its run and
