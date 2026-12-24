@@ -328,32 +328,68 @@ class LocalExecutor:
 def _run_command(
     command: str, env: dict[str, str], timeout_sec: float
 ) -> tuple[int | None, str]:
-    """Run the agent's shell command; returns ``(exit code, stderr)``.
+    """Run the agent's shell command; returns ``(exit code, stderr tail)``.
 
     The exit code is ``None`` when the budget ran out. The command gets its
-    own process group, and the whole group is killed when it ends either
-    way: killing only the shell would leave everything it started (``a; b``,
-    ``cd x && python y``, a backgrounded worker) running past the deadline.
+    own process group, and the whole group is killed the moment the shell
+    exits or the budget ends: killing only the shell would leave everything
+    it started (a subshell, a pipeline, a backgrounded worker) running past
+    the deadline.
+
+    Output goes to files, not pipes. Waiting on a pipe means waiting for
+    every process that inherited it, so a backgrounded worker would keep the
+    run open after the shell had exited, and one that left the group could
+    keep it open for good.
+
+    What this cannot stop is a process that leaves the group on purpose
+    (``setsid``): it is no longer findable from here, and it outlives the
+    episode. Local runs are for development, where the command is yours;
+    containers are what bound an agent that is not.
     """
-    proc = subprocess.Popen(
-        command,
-        shell=True,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        _, stderr = proc.communicate(timeout=timeout_sec)
-        return proc.returncode, stderr
-    except subprocess.TimeoutExpired:
-        return None, ""
-    finally:
-        _kill_group(proc)
-        # Reap the shell and close its pipes. The group is dead, so this
-        # returns at once.
-        proc.communicate()
+    with tempfile.TemporaryFile() as stderr:
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+            start_new_session=True,
+        )
+        try:
+            exited = _wait_unreaped(proc, timeout_sec)
+        finally:
+            _kill_group(proc)
+            proc.wait()  # the shell is dead or dying: reap it
+        stderr.seek(0, os.SEEK_END)
+        stderr.seek(max(0, stderr.tell() - 4096))
+        # Whatever the command wrote, in whatever encoding: this is a
+        # diagnostic, and failing to decode it must not cost the grade.
+        tail = stderr.read().decode(errors="replace")
+    return (proc.returncode if exited else None), tail
+
+
+def _wait_unreaped(proc: subprocess.Popen, timeout_sec: float) -> bool:
+    """Wait until *proc* exits or the timeout passes; True if it exited.
+
+    Where the platform allows, the exit is observed without reaping the
+    process, so its pid (which is also its group's id) still belongs to it
+    when :func:`_kill_group` signals the group. Reaped first, the pid could
+    be handed to an unrelated process in between.
+    """
+    if not hasattr(os, "waitid"):  # pragma: no cover - e.g. macOS before 3.13
+        try:
+            proc.wait(timeout=timeout_sec)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
