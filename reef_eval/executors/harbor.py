@@ -4,14 +4,19 @@ without it."""
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
+from reef_eval import signing
 from reef_eval.executors.base import SetupError
 from reef_eval.submissions import load_trace
-from reef_eval.types import EpisodeResult, EpisodeSpec
+from reef_eval.types import EpisodeResult, EpisodeSpec, TracePoint
+
+logger = logging.getLogger("reef-eval")
 
 STATE_TARGET = "/reef_eval/state"
 """Where a stream's state directory appears inside the agent's container."""
@@ -87,14 +92,37 @@ class HarborExecutor:
             }
         )
 
+        # A task whose judge signs its result gets the key now, before
+        # Compose reads the environment to start that judge.
+        signed = _signs_results(Path(spec.task), overrides)
+        key = signing.judge_key() if signed else ""
+        judge = signing.judge_id(Path(spec.task)) if signed else None
+
+        started = time.time()
         trial = await Trial.create(config)
         result = await trial.run()
+        ended = time.time()
 
         rewards = result.verifier_result.rewards if result.verifier_result else {}
         failure = result.exception_info
         error = failure.exception_message if failure is not None else None
         error_type = failure.exception_type if failure is not None else None
-        trace = tuple(load_trace(trial.paths.trial_dir))
+        trace: tuple[TracePoint, ...]
+        if not signed:
+            trace = tuple(load_trace(trial.paths.trial_dir))
+        else:
+            # The log on disk is not read at all here: it sits beside the
+            # reward file, as rewritable as that is. The signed reply
+            # carries the submissions too.
+            rewards, trace, error, error_type = _trusted_outcome(
+                trial.paths.trial_dir / "verifier",
+                key,
+                (started, ended),
+                judge=judge,
+                claimed=dict(rewards),
+                error=error,
+                error_type=error_type,
+            )
         return EpisodeResult(
             rewards=dict(rewards),
             uri=result.trial_uri,
@@ -104,6 +132,65 @@ class HarborExecutor:
             usage=_harbor_usage(result.agent_result, len(trace)),
             agent_exit_code=_agent_exit_code(trial.paths.trial_dir),
         )
+
+
+UNTRUSTED = "UntrustedResultError"
+"""The ``error_type`` of an episode whose result could not be shown to be
+the judge's."""
+
+
+def _signs_results(task_dir: Path, overrides: dict[str, Any]) -> bool:
+    """Whether this episode's result will come back signed.
+
+    The task has to pass its judge the key, and the key has to get there:
+    Compose fills it in from this process's environment, which is how the
+    local Docker backend runs. Other backends start the judge elsewhere, so
+    their results are taken as Harbor reports them.
+    """
+    backend = (overrides.get("environment") or {}).get("type") or "docker"
+    return backend == "docker" and signing.is_signed_task(task_dir)
+
+
+def _trusted_outcome(
+    verifier_dir: Path,
+    key: str,
+    window: tuple[float, float],
+    *,
+    judge: str | None = None,
+    claimed: dict[str, Any],
+    error: str | None,
+    error_type: str | None,
+) -> tuple[dict[str, Any], tuple[TracePoint, ...], str | None, str | None]:
+    """The episode's reward, trace and error, from the judge's signed result.
+
+    *claimed* is the reward Harbor read from the agent's container, where a
+    process the agent left running can rewrite it. It is never returned: the
+    signed result replaces it, and without one there is no reward at all.
+    """
+    try:
+        final = signing.read_final(verifier_dir, key, *window, judge=judge)
+    except signing.UntrustedResult as untrusted:
+        if error is not None and not claimed:
+            # The trial failed before anything was graded. That is its own
+            # error, and the missing signature is only a symptom of it.
+            return {}, (), error, error_type
+        logger.warning(
+            "refusing the reward in %s: %s (the container reported %s)",
+            verifier_dir,
+            untrusted,
+            claimed or "no reward",
+        )
+        refusal = (
+            f"the reward could not be verified as the judge's: {untrusted}. "
+            f"The agent's container reported {claimed or 'no reward'}."
+        )
+        return {}, (), refusal, UNTRUSTED
+    trace = tuple(
+        TracePoint(t=float(entry["t"]), score=float(entry["score"]))
+        for entry in final.get("submissions", [])
+        if isinstance(entry, dict) and "t" in entry and "score" in entry
+    )
+    return {"reward": float(final["reward"])}, trace, error, error_type
 
 
 def _unset_compose_vars(task_dir: Path) -> list[str]:

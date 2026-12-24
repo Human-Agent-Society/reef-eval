@@ -18,6 +18,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
+from reef_eval import signing
 from reef_eval.types import EpisodeResult, EpisodeSpec, TracePoint
 
 logger = logging.getLogger("reef-eval")
@@ -86,7 +87,7 @@ class LocalExecutor:
                 _run_command,
                 command,
                 {
-                    **os.environ,
+                    **_environment(),
                     "JUDGE_URL": judge_url,
                     "BUDGET_SEC": str(budget),
                     **state_env,  # a stream's carried state, if any
@@ -117,6 +118,17 @@ class LocalExecutor:
             error=error,
             usage={"n_submissions": float(len(submissions))},
         )
+
+
+def _environment() -> dict[str, str]:
+    """This process's environment, for a process started on its behalf.
+
+    Without the judge signing key. A Harbor episode in the same process puts
+    that key in the environment for Compose to read, and a local agent
+    command that inherited it could sign any result it liked for the
+    container episodes that follow.
+    """
+    return {k: v for k, v in os.environ.items() if k != signing.KEY_VARIABLE}
 
 
 def _run_command(
@@ -212,7 +224,7 @@ def _start_judge(
             judge = subprocess.Popen(
                 [sys.executable, str(judge_dir / "judge_server.py")],
                 env={
-                    **os.environ,
+                    **_environment(),
                     "PORT": str(port),
                     "VERIFIER_PORT": str(verifier_port),
                     "JUDGE_DIR": str(judge_dir),

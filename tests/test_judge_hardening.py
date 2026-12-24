@@ -70,7 +70,14 @@ def _post(url: str, body: bytes, headers: dict | None = None) -> tuple[int, dict
 
 
 @pytest.mark.parametrize("task_dir", FIRST_PARTY, ids=lambda p: p.name)
-@pytest.mark.parametrize("generic", ["environment/judge_server.py", "tests/grade.py"])
+@pytest.mark.parametrize(
+    "generic",
+    [
+        "environment/judge_server.py",
+        "environment/docker-compose.yaml",
+        "tests/grade.py",
+    ],
+)
 def test_generic_judge_files_match_the_template(task_dir, generic):
     """Each task carries its own copy of the files "task authors never edit"
     (its images are built from its own directory). A fix to the template that
