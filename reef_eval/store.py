@@ -116,8 +116,12 @@ class Store:
         other episode's.
         """
         with self._lock:
-            count = self._delete_prefix(key_prefix)
-            self._conn.commit()
+            try:
+                count = self._delete_prefix(key_prefix)
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()  # as in put_many: leave nothing pending
+                raise
             return count
 
     def _delete_prefix(self, key_prefix: str) -> int:
