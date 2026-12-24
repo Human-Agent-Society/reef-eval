@@ -1,0 +1,48 @@
+"""An episode lands in the store whole, under its own key and no other."""
+
+import pytest
+
+from reef_eval import FakeExecutor, Lab
+from reef_eval.types import TracePoint
+
+
+async def test_a_key_with_glob_characters_retries_and_spares_its_neighbours(tmp_path):
+    """Trace rows a crashed run left behind are cleared for that key only,
+    whatever characters the key holds."""
+    from reef_eval.types import Row
+
+    executor = FakeExecutor(
+        score=lambda spec: {"reward": 1.0},
+        trace=lambda spec: [TracePoint(t=0.0, score=1.0)],
+    )
+    lab = Lab(tmp_path / "lab", executor=executor)
+    await lab.run("tasks/demo", {"name": "nop"}, key="a1")
+    stale = Row(key="a[1]#t0", kind="trace", task="t", tags={}, rewards={"score": 0.0})
+    lab.store.put(stale)
+
+    await lab.run("tasks/demo", {"name": "nop"}, key="a[1]")
+
+    keys = sorted(lab.df()["key"])
+    assert keys == ["a1", "a1#t0", "a[1]", "a[1]#t0"]
+    assert lab.store.get("a[1]#t0").rewards == {"score": 1.0}
+
+
+async def test_an_episode_is_stored_whole_or_not_at_all(tmp_path):
+    """The trace and the episode row are one transaction, so a failed write
+    leaves nothing for the next run to trip over."""
+
+    executor = FakeExecutor(
+        score=lambda spec: {"reward": 1.0},
+        trace=lambda spec: [TracePoint(t=0.0, score=1.0)],
+    )
+    lab = Lab(tmp_path / "lab", executor=executor)
+    original = lab.store.put_many
+
+    def failing(rows, **kwargs):
+        rows = list(rows)
+        return original([*rows, rows[-1]], **kwargs)  # a duplicate key
+
+    lab.store.put_many = failing
+    with pytest.raises(Exception, match="UNIQUE"):
+        await lab.run("tasks/demo", {"name": "nop"}, key="k")
+    assert lab.df().empty
