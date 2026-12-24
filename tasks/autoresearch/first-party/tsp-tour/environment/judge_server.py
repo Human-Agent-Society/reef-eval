@@ -10,9 +10,11 @@ files next to it:
   hidden tests live: the file ships only in the judge image, and querying
   it costs the whole session (see /final below).
 - ``judge_config.json``: ``{"max_submissions": int|null,
-  "min_interval_sec": float}``. The submission budget is the task's
-  anti-probing dial: generous for public metrics, tight where feedback
-  would leak information.
+  "min_interval_sec": float, "max_submission_bytes": int}``. The
+  submission budget is the task's anti-probing dial: generous for public
+  metrics, tight where feedback would leak information.
+  ``max_submission_bytes`` (default 64 MiB) bounds one upload, which the
+  judge otherwise reads into memory whole.
 
 Two ports, two capability levels:
 
@@ -21,7 +23,9 @@ Agent port (``PORT``, default 8082), the URL handed to the agent as
 
 - ``POST /submit``: body = the raw solution file. Scores it, appends to
   the submission log, returns ``{"n", "score", "reason", "best", "remaining"}``.
-  Over budget or too soon returns 429.
+  Over budget or too soon returns 429; a body over ``max_submission_bytes``
+  returns 413 and one without a valid ``Content-Length`` returns 411, both
+  without counting as a submission.
 - ``GET /status``: ``{"used", "remaining", "best"}``.
 - ``GET /final``: 403. Finalization is a verifier-only capability; the
   agent cannot trigger or observe hidden evaluation.
@@ -43,7 +47,10 @@ filesystem-hidden token locally):
 
 The token is generated at startup with ``secrets.token_hex(32)`` and
 written to ``{DATA_DIR}/.verifier_token``, a file inside the judge's own
-filesystem/container, never in the agent's environment. The local executor
+filesystem/container, never in the agent's environment. ``DATA_DIR`` is
+readable by the judge's own user only: it also holds every submitted
+payload, and a ``score.py`` that runs submitted code as another user must
+not be handing it the earlier submissions. The local executor
 reads it from there; the container verifier fetches it via ``GET /token``
 on the verifier port (which the agent should not be able to reach; see
 ``allowed_hosts`` and the deployment docs).
@@ -67,6 +74,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/judge/data"))
 PORT = int(os.environ.get("PORT", "8082"))
 VERIFIER_PORT = int(os.environ.get("VERIFIER_PORT", str(PORT + 1)))
 VERIFIER_TOKEN = secrets.token_hex(32)
+DEFAULT_MAX_SUBMISSION_BYTES = 64 * 1024 * 1024
 
 
 def _load(name: str):
@@ -91,29 +99,43 @@ class Judge:
         config = _config()
         self.max_submissions = config.get("max_submissions")
         self.min_interval_sec = float(config.get("min_interval_sec", 0))
+        self.max_submission_bytes = int(
+            config.get("max_submission_bytes", DEFAULT_MAX_SUBMISSION_BYTES)
+        )
         self.t0 = time.monotonic()
         self.log: list[dict] = []
         self.finalized: dict | None = None
+        # Two locks. ``scoring`` admits one submission (or the finalization)
+        # at a time, for as long as its scoring takes. ``lock`` guards the
+        # log and is only ever held briefly, so /status answers while a slow
+        # score.py is still running.
+        self.scoring = threading.Lock()
         self.lock = threading.Lock()
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _private_dir(DATA_DIR)
+
+    def _refusal(self, now: float) -> tuple[int, dict] | None:
+        """Why a submission arriving at *now* is refused, if it is.
+        Call with ``lock`` held."""
+        if self.finalized is not None:
+            return 429, {"error": "session finalized, no more submissions"}
+        if self.max_submissions is not None and len(self.log) >= int(
+            self.max_submissions
+        ):
+            return 429, {"error": "submission limit reached", "used": len(self.log)}
+        if self.log and now - self.log[-1]["t"] < self.min_interval_sec:
+            wait = self.min_interval_sec - (now - self.log[-1]["t"])
+            return 429, {"error": "too soon", "retry_after_sec": round(wait, 1)}
+        return None
 
     def submit(self, body: bytes) -> tuple[int, dict]:
-        with self.lock:
-            if self.finalized is not None:
-                return 429, {"error": "session finalized, no more submissions"}
+        with self.scoring:
             now = time.monotonic() - self.t0
-            if self.max_submissions is not None and len(self.log) >= int(
-                self.max_submissions
-            ):
-                return 429, {
-                    "error": "submission limit reached",
-                    "used": len(self.log),
-                }
-            if self.log and now - self.log[-1]["t"] < self.min_interval_sec:
-                wait = self.min_interval_sec - (now - self.log[-1]["t"])
-                return 429, {"error": "too soon", "retry_after_sec": round(wait, 1)}
+            with self.lock:
+                refusal = self._refusal(now)
+                if refusal is not None:
+                    return refusal
+                n = len(self.log)
 
-            n = len(self.log)
             payload = DATA_DIR / f"submission_{n}"
             payload.write_bytes(body)
             try:
@@ -121,15 +143,17 @@ class Judge:
                 score, reason = float(result["reward"]), result.get("reason", "")
             except Exception as e:  # a broken submission scores 0, loudly
                 score, reason = 0.0, f"scoring failed: {e!r}"
-            self.log.append(
-                {"n": n, "t": round(now, 3), "score": score, "reason": reason}
-            )
-            best = max(entry["score"] for entry in self.log)
-            remaining = (
-                None
-                if self.max_submissions is None
-                else int(self.max_submissions) - len(self.log)
-            )
+
+            with self.lock:
+                self.log.append(
+                    {"n": n, "t": round(now, 3), "score": score, "reason": reason}
+                )
+                best = max(entry["score"] for entry in self.log)
+                remaining = (
+                    None
+                    if self.max_submissions is None
+                    else int(self.max_submissions) - len(self.log)
+                )
             return 200, {
                 "n": n,
                 "score": score,
@@ -151,11 +175,16 @@ class Judge:
             }
 
     def final_result(self) -> dict:
-        with self.lock:
-            if self.finalized is not None:
-                return self.finalized
-            self.finalized = self._compute_final()
-            return self.finalized
+        # Waits for a submission still being scored, then closes the session:
+        # every later /submit finds ``finalized`` set and is refused.
+        with self.scoring:
+            with self.lock:
+                if self.finalized is not None:
+                    return self.finalized
+            result = self._compute_final()
+            with self.lock:
+                self.finalized = result
+            return result
 
     def _compute_final(self) -> dict:
         if not self.log:
@@ -183,10 +212,23 @@ class Judge:
         }
 
 
+def _private_dir(path: Path) -> None:
+    """Create *path* for the judge's own user only (see the module docstring)."""
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write *text* to a file no other user can read, from its first byte."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    path.chmod(0o600)  # an existing file keeps its old mode through O_CREAT
+
+
 judge = Judge()
 
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-(DATA_DIR / ".verifier_token").write_text(VERIFIER_TOKEN)
+_write_private(DATA_DIR / ".verifier_token", VERIFIER_TOKEN)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -228,8 +270,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/submit":
             self._reply(404, {"error": "unknown path"})
             return
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+            if length < 0:
+                raise ValueError(length)
+        except ValueError:
+            self._refuse(411, {"error": "a valid Content-Length is required"})
+            return
+        if length > judge.max_submission_bytes:
+            self._refuse(
+                413,
+                {
+                    "error": "submission too large",
+                    "max_submission_bytes": judge.max_submission_bytes,
+                },
+            )
+            return
         code, payload = judge.submit(self.rfile.read(length))
+        self._reply(code, payload)
+
+    def _refuse(self, code: int, payload: dict) -> None:
+        """Reply without reading the body, then drop the connection: the
+        unread body would otherwise be parsed as the next request."""
+        self.close_connection = True
         self._reply(code, payload)
 
     def log_message(self, *args):
