@@ -116,11 +116,11 @@ def test_put_many_clears_a_prefix_in_the_same_transaction(store):
 
 
 def test_a_failed_put_many_keeps_what_it_would_have_cleared(store):
-    store.put(row(key="e1#stale", kind="trace"))
+    store.put(row(key="e1#t0", kind="trace"))
     store.put(row(key="e1"))
     with pytest.raises(Exception, match="UNIQUE"):
         store.put_many([row(key="e1")], clear_traces_of="e1")
-    assert store.get("e1#stale") is not None
+    assert store.get("e1#t0") is not None
 
 
 @pytest.mark.parametrize("last", ["\ud7ff", "\U0010ffff", "#"])
