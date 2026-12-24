@@ -121,3 +121,46 @@ def test_a_failed_put_many_keeps_what_it_would_have_cleared(store):
     with pytest.raises(Exception, match="UNIQUE"):
         store.put_many([row(key="e1")], clear_prefix="e1#")
     assert store.get("e1#stale") is not None
+
+
+@pytest.mark.parametrize("last", ["\ud7ff", "\U0010ffff", "#"])
+def test_delete_prefix_at_the_edges_of_unicode(store, last):
+    """The upper end of the key range is the prefix with its last character
+    bumped, which has no meaning after U+10FFFF and lands on a surrogate
+    after U+D7FF."""
+    prefix = f"e{last}"
+    store.put(row(key=f"{prefix}t0", kind="trace"))
+    store.put(row(key="e", kind="episode"))
+    store.put(row(key="f", kind="episode"))
+    assert store.delete_prefix(prefix) == 1
+    assert store.get("e") is not None
+    assert store.get("f") is not None
+
+
+def test_a_failed_commit_leaves_nothing_pending(store):
+    """A commit can fail after the inserts succeeded. The batch must not stay
+    on the connection, where get() would see it and the next write would
+    commit it."""
+    import sqlite3
+
+    class FailingCommit:
+        def __init__(self, conn):
+            self._conn = conn
+            self.fail = True
+
+        def commit(self):
+            if self.fail:
+                raise sqlite3.OperationalError("database is locked")
+            self._conn.commit()
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    store._conn = FailingCommit(store._conn)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        store.put_many([row(key="e1")])
+    assert store.get("e1") is None
+
+    store._conn.fail = False
+    store.put(row(key="e2"))
+    assert store.get("e1") is None  # the failed batch did not ride along

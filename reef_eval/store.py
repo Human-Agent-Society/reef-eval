@@ -88,10 +88,14 @@ class Store:
                     " VALUES (?, ?, ?, ?, ?, ?, ?)",
                     params,
                 )
+                # Inside the try: a commit can fail too (another process
+                # holding the file locked), and without the rollback the
+                # batch would stay pending on this connection, visible to
+                # get() as if stored and committed by whatever wrote next.
+                self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
-            self._conn.commit()
 
     def get(self, key: str) -> Row | None:
         with self._lock:
@@ -130,9 +134,12 @@ class Store:
                 (len(key_prefix), key_prefix),
             )
         else:
+            # U+D800..U+DFFF are surrogates, which are not characters and
+            # cannot be stored, so the one after U+D7FF is U+E000.
+            following = 0xE000 if last == 0xD7FF else last + 1
             cur = self._conn.execute(
                 "DELETE FROM results WHERE key >= ? AND key < ?",
-                (key_prefix, key_prefix[:-1] + chr(last + 1)),
+                (key_prefix, key_prefix[:-1] + chr(following)),
             )
         return cur.rowcount
 
