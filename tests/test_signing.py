@@ -306,3 +306,101 @@ async def test_a_local_command_never_sees_the_signing_key(tmp_path, monkeypatch)
         },
     )
     assert seen.read_text().strip() == "key=none"
+
+
+# ------------------------------------------------- the sealed final grade
+
+SYMBOLIC = TEMPLATE.parent / "autoresearch" / "first-party" / "symbolic-regression"
+
+
+def _judge_function(name: str):
+    """One function out of the judge's source, without starting a judge."""
+    source = (TEMPLATE / "environment" / "judge_server.py").read_text()
+    start = source.index(f"def {name}(")
+    namespace: dict = {}
+    exec(
+        "import hashlib, hmac, json\n" + source[start : source.index("\n\n\n", start)],
+        namespace,
+    )
+    return namespace[name]
+
+
+def test_the_host_opens_what_the_judge_seals():
+    seal = _judge_function("seal")
+    nonce = bytes(range(16))
+    for secret in (
+        {"reward": 0.25, "reason": "ok"},
+        {"reward": 1 / 3, "reason": "x" * 500},
+    ):
+        sealed = seal(secret, KEY, nonce)
+        assert signing.unseal(sealed, KEY, nonce) == secret
+        assert json.dumps(secret["reward"]) not in bytes.fromhex(sealed).decode(
+            "latin1"
+        )
+    with pytest.raises(ValueError):
+        signing.unseal(seal({"reward": 1.0}, KEY, nonce), "another-key", nonce)
+
+
+def test_an_agent_that_reaches_the_verifier_port_does_not_see_the_final_grade(
+    tmp_path, monkeypatch
+):
+    """The agent can call /token and /final itself (the network allows the
+    judge as a host, not port by port). With hidden tests in final.py, what
+    comes back in the clear must be only its session score; the final grade
+    is for the host."""
+    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
+    started = time.time()
+    proc, agent_url, verifier_url = _start_judge(
+        SYMBOLIC / "environment", tmp_path / "data", tmp_path / "judge.log"
+    )
+    try:
+        request = urllib.request.Request(
+            f"{agent_url}/submit", data=json.dumps({"expr": "0.5 * x"}).encode()
+        )
+        session = json.loads(urllib.request.urlopen(request, timeout=10).read())
+        reply_bytes = _final_from((agent_url, verifier_url))
+    finally:
+        proc.kill()
+        proc.wait()
+
+    reply = json.loads(reply_bytes)
+    hidden = json.loads((SYMBOLIC / "tests" / "grader_tests.json").read_text())[
+        "final_cases"
+    ][0]["reward"]
+    assert session["score"] != pytest.approx(hidden)  # the two really differ
+
+    # What the agent can read:
+    assert reply["reward"] == session["score"]
+    assert str(hidden)[:8] not in reply_bytes.decode()
+    assert "sealed" in reply
+
+    # What the host records:
+    verifier_dir = tmp_path / "verifier"
+    verifier_dir.mkdir()
+    (verifier_dir / signing.FINAL_FILE).write_bytes(reply_bytes)
+    result = signing.read_final(
+        verifier_dir, KEY, started, time.time(), judge=signing.judge_id(SYMBOLIC)
+    )
+    assert result["reward"] == pytest.approx(hidden)
+    assert result["session_reward"] == session["score"]
+
+
+def test_a_sealed_part_that_was_swapped_or_cut_is_refused(tmp_path):
+    seal = _judge_function("seal")
+    nonce = bytes(16)
+    good = final(
+        sealed=seal({"reward": 0.9, "reason": "ok"}, KEY, nonce), nonce=nonce.hex()
+    )
+    good["signature"] = signing.sign(good, KEY)
+    opened = signing.read_final(write(tmp_path, good), KEY, 990.0, 1010.0)
+    assert opened["reward"] == 0.9
+
+    swapped = {**good, "sealed": seal({"reward": 1.0, "reason": "ok"}, KEY, nonce)}
+    with pytest.raises(signing.UntrustedResult, match="does not match"):
+        signing.read_final(write(tmp_path, swapped), KEY, 990.0, 1010.0)
+
+    # Signed by the judge, yet unreadable: refused, not half-trusted.
+    cut = final(sealed="zz", nonce=nonce.hex())
+    cut["signature"] = signing.sign(cut, KEY)
+    with pytest.raises(signing.UntrustedResult, match="sealed"):
+        signing.read_final(write(tmp_path, cut), KEY, 990.0, 1010.0)

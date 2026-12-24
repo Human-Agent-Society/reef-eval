@@ -13,6 +13,11 @@ result with an HMAC over it, the verifier saves that reply as it came, and
 :func:`read_final` recomputes the HMAC here. An edited or invented result
 fails the check, and so does one copied from an earlier episode, because
 the signed result carries the time it was issued.
+
+The final grade itself travels sealed (encrypted under the same key). The
+agent can reach the judge's verifier port, so anything the judge says there
+in the clear the agent can read; what it says in the clear is the best
+session score, which the agent sees after every submission anyway.
 """
 
 from __future__ import annotations
@@ -62,6 +67,23 @@ def sign(result: dict[str, Any], key: str) -> str:
     body = {k: v for k, v in result.items() if k != "signature"}
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
     return hmac.new(key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+
+
+def unseal(sealed: str, key: str, nonce: bytes) -> dict[str, Any]:
+    """Decrypt what the judge's ``seal`` produced. Raises ``ValueError`` on
+    anything that is not a sealed JSON object."""
+    data = bytes.fromhex(sealed)
+    stream_key = hmac.new(key.encode(), b"seal", hashlib.sha256).digest()
+    stream = b""
+    counter = 0
+    while len(stream) < len(data):
+        block = nonce + counter.to_bytes(8, "big")
+        stream += hmac.new(stream_key, block, hashlib.sha256).digest()
+        counter += 1
+    secret = json.loads(bytes(a ^ b for a, b in zip(data, stream, strict=False)))
+    if not isinstance(secret, dict):
+        raise ValueError("the sealed part is not an object")
+    return secret
 
 
 def judge_id(task_dir: Path) -> str:
@@ -140,6 +162,14 @@ def read_final(
         raise UntrustedResult(
             "the signed result is from another task's judge, not this task's"
         )
+    if "sealed" in result:
+        # The reward in the clear is only the best session score, which the
+        # agent could see anyway. The final grade is the sealed one.
+        try:
+            final = unseal(result["sealed"], key, bytes.fromhex(result["nonce"]))
+        except (KeyError, TypeError, ValueError, RecursionError) as error:
+            raise UntrustedResult("the sealed final grade cannot be read") from error
+        result = {**result, "session_reward": result.get("reward"), **final}
     reward = result.get("reward")
     if not isinstance(reward, (int, float)) or isinstance(reward, bool):
         raise UntrustedResult("the signed result has no numeric reward")

@@ -49,8 +49,10 @@ Finalization runs on a separate verifier port (`VERIFIER_PORT`, default
 written to `{DATA_DIR}/.verifier_token`, inside the judge's own
 filesystem, never in the agent's environment. The local executor reads it
 from there; the container verifier fetches it via `GET /token` on the
-verifier port (which the agent should not be able to reach; the network
-policy keeps the agent on the agent port only).
+verifier port. The agent can reach that port too: the allowlist names
+`judge` as a host and does not tell its ports apart. What keeps the final
+grade from the agent is that it leaves the judge sealed (below), not that
+the port is out of reach.
 
 | Request | Who calls it | What happens |
 |---|---|---|
@@ -64,7 +66,8 @@ network reaches only the judge's agent port (`network_mode =
 
 At the end the verifier calls `GET /final`, the judge freezes the best
 submission by session score, runs `final.py` on it if present, and locks
-the session, so the agent never observes the final evaluation.
+the session. The final grade leaves the judge sealed, so the agent never
+observes it, even if it makes that call itself.
 
 The judge is one container for the whole episode, so it grades every
 submission with whatever the earlier ones left in it. A `score.py` that
@@ -92,14 +95,20 @@ row carries `error_type = UntrustedResultError` instead. Keep that line in
 your compose file. `scripts/e2e_cheat.py` runs agents that try the forgery
 against real containers.
 
-Three limits. Only judge-backed tasks can be signed: a stock Harbor task
+The final grade also travels **sealed**. The agent can reach the judge's
+verifier port (the network allows the judge as a host, not port by port),
+so it can call `/final` itself. With a key, the reply's `reward` in the
+clear is only the best session score, which `/status` already shows; the
+real final grade, the one `final.py` computes on hidden tests, is
+encrypted under the key and only reef-eval opens it. An agent that
+finalizes early ends its own session and learns nothing new.
+
+Two limits. Only judge-backed tasks can be signed: a stock Harbor task
 whose tests inspect the agent's container (terminal-bench, cl-bench) has
-no judge, and its reward is still read from that container. Signing
-applies to the local Docker backend, where Compose
-reads the key from reef-eval's own environment; on other backends the
-reward is taken as Harbor reports it. And the agent can still reach the
-verifier port and finalize its own session early, which ends its run and
-shows it the final grade once.
+no judge, and its reward is still read from that container. And signing
+applies to the local Docker backend, where Compose reads the key from
+reef-eval's own environment; on other backends the reward is taken as
+Harbor reports it, and `/final` returns the final grade in the clear.
 
 ## The submission budget
 
