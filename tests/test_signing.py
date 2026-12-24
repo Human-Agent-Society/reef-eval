@@ -1,0 +1,262 @@
+"""The judge's signature on its final result, and what the host makes of it.
+
+The forgery these guard against was run in containers first: a process the
+agent left behind rewrote ``reward.json`` and a 0.5 was recorded as 1.0.
+``scripts/e2e_cheat.py`` repeats that against real containers; these cover
+the same ground without Docker.
+"""
+
+import importlib.util
+import json
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from reef_eval import signing
+from reef_eval.executors.harbor import UNTRUSTED, _signs_results, _trusted_outcome
+from reef_eval.executors.local import _start_judge
+
+TEMPLATE = Path(__file__).parent.parent / "tasks" / "_template"
+KEY = "k" * 64
+
+
+def final(**changes):
+    result = {
+        "reward": 0.5,
+        "reason": "ok",
+        "best_n": 0,
+        "submissions": [{"n": 0, "t": 1.5, "score": 0.5, "reason": "ok"}],
+        "issued_at": 1000.0,
+    }
+    result.update(changes)
+    return result
+
+
+def signed(key=KEY, **changes):
+    result = final(**changes)
+    result["signature"] = signing.sign(result, key)
+    return result
+
+
+def write(tmp_path, result) -> Path:
+    (tmp_path / signing.FINAL_FILE).write_text(
+        result if isinstance(result, str) else json.dumps(result)
+    )
+    return tmp_path
+
+
+def test_a_signed_result_is_read_back(tmp_path):
+    result = signing.read_final(write(tmp_path, signed()), KEY, 990.0, 1010.0)
+    assert result["reward"] == 0.5
+
+
+def test_the_judge_and_the_host_sign_alike():
+    """The judge cannot import reef-eval, so it carries its own copy of
+    sign(). Only that function is run here: loading the whole module would
+    start a judge."""
+    source = (TEMPLATE / "environment" / "judge_server.py").read_text()
+    start = source.index("def sign(")
+    namespace: dict = {}
+    exec(
+        "import hashlib, hmac, json\n" + source[start : source.index("\n\n\n", start)],
+        namespace,
+    )
+    for result in (final(), signed(), final(reward=1 / 3, submissions=[])):
+        assert namespace["sign"](result, KEY) == signing.sign(result, KEY)
+
+
+@pytest.mark.parametrize(
+    "tampered, why",
+    [
+        (lambda r: {**r, "reward": 1.0}, "does not match"),
+        (lambda r: {**r, "submissions": []}, "does not match"),
+        (lambda r: {**r, "issued_at": 1005.0}, "does not match"),
+        (lambda r: {k: v for k, v in r.items() if k != "signature"}, "no signature"),
+        (lambda r: {**r, "signature": "0" * 64}, "does not match"),
+        (lambda r: {**r, "signature": 7}, "no signature"),
+        (lambda r: [r], "not a result object"),
+        (lambda r: "{not json", "not JSON"),
+    ],
+)
+def test_an_altered_or_unsigned_result_is_refused(tmp_path, tampered, why):
+    with pytest.raises(signing.UntrustedResult, match=why):
+        signing.read_final(write(tmp_path, tampered(signed())), KEY, 990.0, 1010.0)
+
+
+def test_a_result_signed_with_another_key_is_refused(tmp_path):
+    """What an agent that invents its own key would produce."""
+    forged = signed(key="agent-made-this-up", reward=1.0)
+    with pytest.raises(signing.UntrustedResult, match="does not match"):
+        signing.read_final(write(tmp_path, forged), KEY, 990.0, 1010.0)
+
+
+def test_a_result_from_an_earlier_episode_is_refused(tmp_path):
+    """Genuinely signed, by this key, for this task, but kept from a run
+    where the agent did better (a stream carries state between episodes)."""
+    kept = write(tmp_path, signed(issued_at=1000.0))
+    with pytest.raises(signing.UntrustedResult, match="replayed"):
+        signing.read_final(kept, KEY, 2000.0, 2600.0)
+    with pytest.raises(signing.UntrustedResult, match="replayed"):
+        signing.read_final(kept, KEY, 100.0, 900.0)
+
+
+def test_a_missing_result_is_refused(tmp_path):
+    with pytest.raises(signing.UntrustedResult, match="no judge_final.json"):
+        signing.read_final(tmp_path, KEY, 0.0, 1.0)
+
+
+def test_signed_nonsense_is_still_refused(tmp_path):
+    with pytest.raises(signing.UntrustedResult, match="numeric reward"):
+        signing.read_final(write(tmp_path, signed(reward="high")), KEY, 990.0, 1010.0)
+
+
+def test_the_key_is_made_once_and_an_exported_one_is_kept(monkeypatch):
+    monkeypatch.delenv(signing.KEY_VARIABLE, raising=False)
+    first = signing.judge_key()
+    assert len(first) == 64
+    assert signing.judge_key() == first
+
+    monkeypatch.setenv(signing.KEY_VARIABLE, "mine")
+    assert signing.judge_key() == "mine"
+
+
+# ------------------------------------------------ what the executor does
+
+
+def outcome(tmp_path, **kwargs):
+    defaults = dict(claimed={"reward": 0.5}, error=None, error_type=None)
+    return _trusted_outcome(tmp_path, KEY, (990.0, 1010.0), **{**defaults, **kwargs})
+
+
+def test_the_signed_reward_replaces_whatever_the_container_reported(tmp_path):
+    """The forgery: reward.json rewritten to 1.0, the judge's reply intact."""
+    write(tmp_path, signed())
+    rewards, trace, error, error_type = outcome(tmp_path, claimed={"reward": 1.0})
+    assert rewards == {"reward": 0.5}
+    assert [(p.t, p.score) for p in trace] == [(1.5, 0.5)]
+    assert (error, error_type) == (None, None)
+
+
+def test_a_forged_reply_costs_the_episode_its_reward(tmp_path):
+    """The forgery taken one step further: the reply rewritten as well."""
+    write(tmp_path, {**signed(), "reward": 1.0})
+    rewards, trace, error, error_type = outcome(tmp_path, claimed={"reward": 1.0})
+    assert rewards == {}
+    assert trace == ()
+    assert error_type == UNTRUSTED
+    assert "could not be verified" in error
+    assert "1.0" in error  # what the container claimed, for whoever audits it
+
+
+def test_an_agent_stopped_at_the_deadline_keeps_its_signed_reward(tmp_path):
+    write(tmp_path, signed())
+    rewards, _, error, error_type = outcome(
+        tmp_path, error="agent timed out", error_type="AgentTimeoutError"
+    )
+    assert rewards == {"reward": 0.5}
+    assert (error, error_type) == ("agent timed out", "AgentTimeoutError")
+
+
+def test_a_trial_that_never_reached_grading_keeps_its_own_error(tmp_path):
+    rewards, _, error, error_type = outcome(
+        tmp_path, claimed={}, error="image failed", error_type="SandboxBuildFailedError"
+    )
+    assert rewards == {}
+    assert (error, error_type) == ("image failed", "SandboxBuildFailedError")
+
+
+def test_which_episodes_come_back_signed(tmp_path):
+    assert _signs_results(TEMPLATE, {})
+    assert _signs_results(TEMPLATE, {"environment": {"type": "docker"}})
+    # Another backend starts the judge where this process's key cannot reach.
+    assert not _signs_results(TEMPLATE, {"environment": {"type": "modal"}})
+    assert not _signs_results(tmp_path, {})  # no compose file, no key passed
+
+
+# ------------------------------------------------------ the judge's side
+
+
+def _final_from(judge_url_pair):
+    _, verifier_url = judge_url_pair
+    token = json.loads(urllib.request.urlopen(f"{verifier_url}/token").read())["token"]
+    request = urllib.request.Request(
+        f"{verifier_url}/final", headers={"Authorization": f"Bearer {token}"}
+    )
+    return urllib.request.urlopen(request, timeout=10).read()
+
+
+def test_a_judge_given_a_key_signs_what_the_verifier_saves(tmp_path, monkeypatch):
+    """The whole path short of Docker: a real judge with the key, the
+    template verifier's own finalize(), and the host's check."""
+    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
+    started = time.time()
+    proc, agent_url, verifier_url = _start_judge(
+        TEMPLATE / "environment", tmp_path / "data", tmp_path / "judge.log"
+    )
+    try:
+        urllib.request.urlopen(
+            urllib.request.Request(f"{agent_url}/submit", data=b'{"x": 0.5}'),
+            timeout=10,
+        )
+        spec = importlib.util.spec_from_file_location(
+            "template_grade", TEMPLATE / "tests" / "grade.py"
+        )
+        grade = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(grade)
+        monkeypatch.setenv("VERIFIER_JUDGE_URL", verifier_url)
+        reply = grade.finalize(agent_url)
+    finally:
+        proc.kill()
+        proc.wait()
+
+    verifier_dir = tmp_path / "verifier"
+    verifier_dir.mkdir()
+    (verifier_dir / signing.FINAL_FILE).write_text(json.dumps(reply))
+
+    result = signing.read_final(verifier_dir, KEY, started, time.time())
+    assert result["reward"] == 0.5
+    assert [s["score"] for s in result["submissions"]] == [0.5]
+
+
+def test_a_judge_without_a_key_does_not_pretend_to_sign(tmp_path, monkeypatch):
+    monkeypatch.delenv("JUDGE_SIGNING_KEY", raising=False)
+    proc, agent_url, verifier_url = _start_judge(
+        TEMPLATE / "environment", tmp_path / "data", tmp_path / "judge.log"
+    )
+    try:
+        reply = json.loads(_final_from((agent_url, verifier_url)))
+    finally:
+        proc.kill()
+        proc.wait()
+    assert "signature" not in reply
+    assert "issued_at" in reply
+
+
+def test_the_key_does_not_stay_in_the_judges_environment(tmp_path, monkeypatch):
+    """score.py may start processes (string-compression runs submitted code),
+    and they inherit the judge's environment."""
+    judge_dir = tmp_path / "judge"
+    judge_dir.mkdir()
+    (judge_dir / "judge_server.py").write_text(
+        (TEMPLATE / "environment" / "judge_server.py").read_text()
+    )
+    (judge_dir / "judge_config.json").write_text("{}")
+    (judge_dir / "score.py").write_text(
+        "import os\n"
+        "def grade(path):\n"
+        "    leaked = 'JUDGE_SIGNING_KEY' in os.environ\n"
+        "    return {'reward': 0.0 if leaked else 1.0, 'reason': str(leaked)}\n"
+    )
+    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
+    proc, agent_url, _ = _start_judge(
+        judge_dir, tmp_path / "data", tmp_path / "judge.log"
+    )
+    try:
+        request = urllib.request.Request(f"{agent_url}/submit", data=b"{}")
+        scored = json.loads(urllib.request.urlopen(request, timeout=10).read())
+    finally:
+        proc.kill()
+        proc.wait()
+    assert scored["score"] == 1.0, "score.py could read the signing key"

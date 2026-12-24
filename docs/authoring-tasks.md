@@ -79,6 +79,24 @@ user's files and processes cleaned up afterwards.
 keeps the uploaded payloads and its token in a directory only its own
 user can read, for the same reason.
 
+The verifier that asks for the final grade runs in the agent's container,
+and a process the agent left running there can rewrite whatever the
+verifier writes down. So the judge **signs** its final result: reef-eval
+makes a key on the host and the task's `docker-compose.yaml` passes it to
+the judge alone (`JUDGE_SIGNING_KEY: "${REEF_EVAL_JUDGE_KEY:-}"`). The
+verifier saves the judge's reply as it came, and reef-eval records the
+reward only after checking the signature and that the result was issued
+during this episode. A reward that fails the check is not recorded; the
+row carries `error_type = UntrustedResultError` instead. Keep that line in
+your compose file. `scripts/e2e_cheat.py` runs agents that try the forgery
+against real containers.
+
+Two limits. Signing applies to the local Docker backend, where Compose
+reads the key from reef-eval's own environment; on other backends the
+reward is taken as Harbor reports it. And the agent can still reach the
+verifier port and finalize its own session early, which ends its run and
+shows it the final grade once.
+
 ## The submission budget
 
 `judge_config.json` sets the cap. With a public metric and cheap scoring

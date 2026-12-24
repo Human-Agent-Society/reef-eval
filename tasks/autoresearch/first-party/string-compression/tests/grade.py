@@ -11,7 +11,11 @@ the task has one, else the best session score), then writes:
 - ``/logs/verifier/reward.json``: ``{"reward": <float>}``
 - ``/logs/verifier/reason.txt``: the human-readable reason
 - ``/logs/verifier/submissions.jsonl``: one ``{"t", "score"}`` line per
-  submission; reef-eval ingests these as the trusted score-over-time curve.
+  submission;
+- ``/logs/verifier/judge_final.json``: the judge's reply, byte for byte.
+  This is the one reef-eval trusts: it carries the judge's signature, and
+  this script runs where the agent ran, so anything else it writes could
+  have been rewritten by a process the agent left behind.
 
 If ``$VERIFIER_JUDGE_URL`` is set it is used directly; otherwise the
 verifier URL is derived from ``$JUDGE_URL`` by incrementing the port.
@@ -73,6 +77,7 @@ def finalize(judge_url: str) -> dict:
 if __name__ == "__main__":
     result = finalize(os.environ.get("JUDGE_URL", "http://judge:8082"))
     VERIFIER_DIR.mkdir(parents=True, exist_ok=True)
+    (VERIFIER_DIR / "judge_final.json").write_text(json.dumps(result))
     (VERIFIER_DIR / "reward.json").write_text(json.dumps({"reward": result["reward"]}))
     (VERIFIER_DIR / "reason.txt").write_text(result.get("reason") or "ok")
     with (VERIFIER_DIR / "submissions.jsonl").open("w") as f:
