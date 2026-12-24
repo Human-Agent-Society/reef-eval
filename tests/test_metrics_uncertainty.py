@@ -113,3 +113,49 @@ def test_paired_difference_needs_something_to_compare():
     one = metrics.paired_difference(a, a).iloc[0]
     assert (one["difference"], one["n"]) == (0.0, 1)
     assert math.isnan(one["stderr"])
+
+
+def test_a_scored_row_without_a_cluster_is_refused():
+    """Dropped from the error but kept in the mean, the bar would describe
+    different rows from the number it sits on."""
+    df = pd.DataFrame({"task": ["a", "b", None], "reward": [0.0, 1.0, 0.5]})
+    with pytest.raises(ValueError, match="1 scored row"):
+        metrics.mean_stderr(df, cluster="task")
+
+    # An unscored row is left out of everything, so its missing label is moot.
+    df = pd.DataFrame({"task": ["a", "b", None], "reward": [0.0, 1.0, None]})
+    out = metrics.mean_stderr(df, cluster="task").iloc[0]
+    assert (out["count"], out["stderr"]) == (2, pytest.approx(0.5))
+
+
+def test_unused_categories_are_not_clusters_groups_or_tasks():
+    tasks = pd.Categorical(["a", "a"], categories=["a", "b", "c"])
+    df = pd.DataFrame({"task": tasks, "reward": [0.2, 0.4]})
+
+    one_cluster = metrics.mean_stderr(df, cluster="task").iloc[0]
+    assert math.isnan(one_cluster["stderr"])  # one real cluster, not three
+
+    grouped = metrics.mean_stderr(df, by=["task"])
+    assert grouped["task"].tolist() == ["a"]
+
+    other = pd.DataFrame(
+        {"task": pd.Categorical(["b"], categories=["a", "b", "c"]), "reward": [1.0]}
+    )
+    with pytest.raises(ValueError, match="share no"):
+        metrics.paired_difference(df, other)
+    same = metrics.paired_difference(df, df).iloc[0]
+    assert same["n"] == 1
+
+
+def test_rows_with_no_group_value_are_a_group_not_a_gap():
+    df = pd.DataFrame({"model": ["m1", None, None], "reward": [1.0, 0.0, 1.0]})
+    out = metrics.mean_stderr(df, by=["model"])
+    assert out["count"].sum() == 3
+    assert out[out["model"].isna()].iloc[0]["mean"] == 0.5
+
+
+@pytest.mark.parametrize("name", ["mean", "count", "stderr"])
+def test_grouping_by_a_column_named_like_a_result_is_refused(name):
+    df = pd.DataFrame({name: ["x", "y"], "reward": [0.0, 1.0]})
+    with pytest.raises(ValueError, match="Rename"):
+        metrics.mean_stderr(df, by=[name])

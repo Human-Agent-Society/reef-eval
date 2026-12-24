@@ -372,12 +372,28 @@ def mean_stderr(
     ``stderr`` is NaN where it cannot be estimated: fewer than two rows, or
     fewer than two clusters. Rows with no score (an episode that errored)
     are left out of all three numbers, so check ``count`` against what you
-    ran.
+    ran. A scored row with no *cluster* value raises: it could only be
+    dropped from the error while staying in the mean. Rows with no value in
+    a *by* column form a group of their own.
     """
-    needed = [score, *(by or []), *([cluster] if cluster else [])]
+    by = list(by or [])
+    needed = [score, *by, *([cluster] if cluster else [])]
     missing = [c for c in needed if c not in df]
     if missing:
         raise KeyError(f"no {missing} column(s) in the frame")
+    taken = sorted({"mean", "count", "stderr"} & set(by))
+    if taken:
+        raise ValueError(
+            f"cannot group by {taken}: the result has columns of the same "
+            "name. Rename the column first."
+        )
+    if cluster is not None:
+        unlabelled = int((df[score].notna() & df[cluster].isna()).sum())
+        if unlabelled:
+            raise ValueError(
+                f"{unlabelled} scored row(s) have no {cluster!r} value, so they "
+                "belong to no cluster. Fill the column or drop those rows."
+            )
 
     def _one(g: pd.DataFrame) -> dict:
         g = g[g[score].notna()]
@@ -388,7 +404,8 @@ def mean_stderr(
         if cluster is None:
             stderr = float(g[score].std(ddof=1)) / math.sqrt(n) if n > 1 else math.nan
         else:
-            sums = (g[score] - mean).groupby(g[cluster]).sum()
+            # observed: a categorical column's unused labels are not clusters.
+            sums = (g[score] - mean).groupby(g[cluster], observed=True).sum()
             c = len(sums)
             stderr = (
                 math.sqrt(c / (c - 1) * float((sums**2).sum())) / n
@@ -401,7 +418,7 @@ def mean_stderr(
         return pd.DataFrame([_one(df)])
     rows = [
         {**dict(zip(by, k if isinstance(k, tuple) else (k,), strict=True)), **_one(g)}
-        for k, g in df.groupby(by)
+        for k, g in df.groupby(by, observed=True, dropna=False)
     ]
     return pd.DataFrame(rows, columns=[*by, "mean", "count", "stderr"])
 
@@ -426,7 +443,8 @@ def paired_difference(
     both runs share and which cancels when they are compared task by task.
     The standard error here is of the per-task differences.
 
-    Tasks only one frame has are left out, so check ``n``. With no task in
+    Tasks only one frame has are left out, as are rows with no *on* value,
+    so check ``n``. With no task in
     common there is nothing to compare, and that raises. ``stderr`` is NaN
     with a single shared task.
     """
@@ -434,8 +452,10 @@ def paired_difference(
         missing = [c for c in (on, score) if c not in frame]
         if missing:
             raise KeyError(f"no {missing} column(s) in frame {name}")
-    left = a[a[score].notna()].groupby(on)[score].mean()
-    right = b[b[score].notna()].groupby(on)[score].mean()
+    # observed: a categorical column's unused labels are not tasks either
+    # run attempted, and must not count as shared ones.
+    left = a[a[score].notna()].groupby(on, observed=True)[score].mean()
+    right = b[b[score].notna()].groupby(on, observed=True)[score].mean()
     shared = left.index.intersection(right.index)
     if len(shared) == 0:
         raise ValueError(f"the two frames share no {on!r} value with a score")
