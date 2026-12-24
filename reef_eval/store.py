@@ -59,14 +59,16 @@ class Store:
         check ``get()`` first, and a violated assumption should be loud."""
         self.put_many([row])
 
-    def put_many(self, rows: Iterable[Row], *, clear_prefix: str | None = None) -> None:
+    def put_many(
+        self, rows: Iterable[Row], *, clear_traces_of: str | None = None
+    ) -> None:
         """Insert *rows* in one transaction: all of them land, or none do.
 
         An episode is its trace rows plus its episode row, and writing them
         together means a crash can never leave half an episode behind. It is
-        also one commit instead of one per row. ``clear_prefix`` first removes
-        rows whose key starts with it, in the same transaction (see
-        :meth:`delete_prefix`). Raises on a duplicate key, storing nothing.
+        also one commit instead of one per row. ``clear_traces_of`` first
+        removes the trace rows of the episode with that key, in the same
+        transaction. Raises on a duplicate key, storing nothing.
         """
         params = [
             (
@@ -82,8 +84,8 @@ class Store:
         ]
         with self._lock:
             try:
-                if clear_prefix is not None:
-                    self._delete_prefix(clear_prefix)
+                if clear_traces_of is not None:
+                    self._delete_traces(clear_traces_of)
                 self._conn.executemany(
                     "INSERT INTO results"
                     " (key, kind, task, tags, rewards, uri, created_at)"
@@ -128,24 +130,42 @@ class Store:
 
     def delete_episode(self, key: str) -> int:
         """Remove one episode: the row stored under *key* and its trace rows
-        (``<key>#...``). Returns how many rows went.
+        (``<key>#t0``, ``<key>#t1``, ...). Returns how many rows went.
 
         This is how an episode is run again in place: with its row gone, the
         next ``Lab.run`` for the key executes instead of skipping. Unlike
-        ``delete_prefix(key)`` it leaves other episodes alone when their keys
-        merely begin the same way (``run1`` and ``run10``).
+        ``delete_prefix(key)`` it leaves other episodes alone, however their
+        keys begin: ``run10`` and ``run1#retry`` are not part of ``run1``.
         """
         with self._lock:
             try:
                 count = self._conn.execute(
                     "DELETE FROM results WHERE key = ?", (key,)
                 ).rowcount
-                count += self._delete_prefix(f"{key}#")
+                count += self._delete_traces(key)
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
             return count
+
+    def _delete_traces(self, key: str) -> int:
+        """Delete the trace rows of the episode stored under *key*, without
+        locking or committing.
+
+        A trace row is ``<key>#t<i>`` with kind ``trace``, and exactly that
+        is matched. Keys are free-form, so ``<key>#`` as a prefix would also
+        take another episode that happens to be named ``<key>#retry``, along
+        with its traces.
+        """
+        prefix = f"{key}#t"
+        return self._conn.execute(
+            "DELETE FROM results WHERE kind = 'trace'"
+            " AND key >= ? AND key < ?"  # the index narrows it to the prefix
+            " AND length(key) > ?"
+            " AND substr(key, ?) NOT GLOB '*[^0-9]*'",  # the rest is an index
+            (prefix, f"{key}#u", len(prefix), len(prefix) + 1),
+        ).rowcount
 
     def _delete_prefix(self, key_prefix: str) -> int:
         """The delete itself, without locking or committing."""
