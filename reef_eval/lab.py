@@ -20,13 +20,14 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any
-
-import pandas as pd
+from typing import TYPE_CHECKING, Any
 
 from reef_eval.budget import Budget
 from reef_eval.executors import Executor, HarborExecutor
 from reef_eval.types import EpisodeSpec, Row, Tags
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger("reef-eval")
 

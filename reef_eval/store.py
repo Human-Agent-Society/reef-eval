@@ -17,10 +17,12 @@ import sqlite3
 import threading
 from collections.abc import Iterable
 from pathlib import Path
-
-import pandas as pd
+from typing import TYPE_CHECKING
 
 from reef_eval.types import Row
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS results (
@@ -147,6 +149,8 @@ class Store:
           ``uri``, ``created_at``) becomes ``tag_<name>``;
         - a reward named like a base or tag column becomes ``reward_<name>``.
         """
+        import pandas as pd  # deferred: most of the package's import time
+
         # Filter in SQL: a store is mostly trace rows, and loading them all to
         # keep the episode rows costs the JSON decode of every one of them.
         query = "SELECT * FROM results"
