@@ -192,37 +192,80 @@ def test_apply_state_mount_preserves_existing_config():
     ]
 
 
-async def test_snapshot_copies_do_not_stall_the_event_loop(tmp_path, monkeypatch):
+async def test_state_copies_run_off_the_event_loop(tmp_path, monkeypatch):
     """Two streams share one event loop. While one copies its state directory
-    the other's episodes must keep moving, so the copy runs on a thread."""
+    the other's episodes must keep moving, so every copy, the restores before
+    a task and the snapshot after it, runs on a thread."""
+    import threading
+
+    from reef_eval import stream as stream_module
+
+    real_copy = stream_module._copy_dir
+    loop_thread = threading.get_ident()
+    copies: list[tuple[str, bool]] = []
+
+    def recording_copy(src, dst):
+        copies.append((dst.parent.name, threading.get_ident() == loop_thread))
+        real_copy(src, dst)
+
+    monkeypatch.setattr(stream_module, "_copy_dir", recording_copy)
+
+    lab = Lab(tmp_path / "lab", executor=learning_executor())
+    await Stream("s", ["t/a", "t/b"]).run(lab, AGENT)
+
+    on_loop = [where for where, on_loop_thread in copies if on_loop_thread]
+    assert on_loop == [], f"copied on the event loop: {on_loop}"
+    # Both kinds happened: restores into the live directory (its parent is
+    # the stream's root) and snapshots (their parent is snapshots/).
+    assert {where for where, _ in copies} == {"snapshots", "s-" + _variant(lab)}
+
+
+def _variant(lab) -> str:
+    return Stream("s", ["t/a", "t/b"]).state_root(lab, AGENT).name.removeprefix("s-")
+
+
+async def test_a_cancelled_run_leaves_no_copy_still_writing(tmp_path, monkeypatch):
+    """Cancel a stream in the middle of a snapshot, then resume it at once.
+    The old copy must be over before the cancellation returns, or the two
+    runs would write the same directories."""
     import asyncio
+    import threading
     import time
 
     from reef_eval import stream as stream_module
 
     real_copy = stream_module._copy_dir
+    in_copy = threading.Event()
+    running = 0
+    overlapped = False
+    guard = threading.Lock()
 
     def slow_copy(src, dst):
-        time.sleep(0.3)
-        real_copy(src, dst)
+        nonlocal running, overlapped
+        with guard:
+            running += 1
+            overlapped = overlapped or running > 1
+        try:
+            if dst.parent.name == "snapshots" and not in_copy.is_set():
+                in_copy.set()
+                time.sleep(0.4)  # the copy the cancellation lands in
+            real_copy(src, dst)
+        finally:
+            with guard:
+                running -= 1
 
     monkeypatch.setattr(stream_module, "_copy_dir", slow_copy)
-
-    beats = 0
-
-    async def heartbeat():
-        nonlocal beats
-        while True:
-            await asyncio.sleep(0.01)
-            beats += 1
-
     lab = Lab(tmp_path / "lab", executor=learning_executor())
-    beat = asyncio.create_task(heartbeat())
-    try:
-        await Stream("s", ["t/a", "t/b"]).run(lab, AGENT)
-    finally:
-        beat.cancel()
+    stream = Stream("s", ["t/a", "t/b", "t/c"])
 
-    # The copies alone take over half a second. A loop blocked for all of it
-    # would not have run the heartbeat once.
-    assert beats > 20, f"the loop ran other work only {beats} time(s)"
+    first = asyncio.create_task(stream.run(lab, AGENT))
+    await asyncio.to_thread(in_copy.wait)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert running == 0, "the cancelled run's copy was still going"
+
+    rows = await stream.run(lab, AGENT)
+
+    assert not overlapped
+    assert [r.rewards["reward"] for r in rows] == [1.0, 2.0, 3.0]

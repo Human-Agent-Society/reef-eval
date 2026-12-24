@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -93,7 +93,7 @@ class Stream:
             # Copying a state directory is blocking file work, and a large one
             # takes a while: on a thread, so other streams sharing this event
             # loop (and their episodes) keep moving meanwhile.
-            await asyncio.to_thread(
+            await _finish_in_thread(
                 self._reset_state, live, prev_snap, init=snapshots / "init"
             )
             logger.info("[%d/%d] %s", position + 1, len(self.tasks), task)
@@ -106,7 +106,7 @@ class Stream:
                 state_dir=str(live),
                 **overrides,
             )
-            await asyncio.to_thread(_copy_dir, live, snap)
+            await _finish_in_thread(_copy_dir, live, snap)
             rows.append(row)
             prev_snap = snap
         return rows
@@ -198,6 +198,35 @@ class Stream:
         if live.exists():
             shutil.rmtree(live)
         _copy_dir(prev_snap, live)
+
+
+async def _finish_in_thread(
+    func: Callable[..., None], *args: Any, **kwargs: Any
+) -> None:
+    """Run blocking file work on a thread, and do not return before it ends.
+
+    A thread cannot be interrupted, so cancelling a plain ``to_thread`` would
+    let the caller move on while the copy was still writing: a stream resumed
+    right after a cancelled run would then share its state directory with the
+    old run's copy. A cancellation that arrives mid-copy is therefore held
+    until the copy has finished, and raised then.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    cancelled: asyncio.CancelledError | None = None
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError as error:
+            if work.cancelled():
+                raise
+            cancelled = error  # ours, not the work's: keep waiting
+        except Exception:
+            break  # the work's own failure; read it below
+    if cancelled is not None:
+        if not work.cancelled():
+            work.exception()  # retrieved, so asyncio does not log it
+        raise cancelled
+    work.result()
 
 
 def _copy_dir(src: Path, dst: Path) -> None:
