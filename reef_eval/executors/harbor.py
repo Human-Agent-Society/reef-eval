@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from reef_eval import signing
+from reef_eval import signing, trialfiles
 from reef_eval.executors.base import SetupError
 from reef_eval.submissions import load_trace
 from reef_eval.types import EpisodeResult, EpisodeSpec, TracePoint
@@ -248,7 +248,8 @@ def _agent_exit_code(trial_dir: Path) -> int | None:
     """
     path = trial_dir / "agent" / "exit-code.txt"
     try:
-        return int(path.read_text().strip())
+        # The agent's own directory: see trialfiles. A real code is a few bytes.
+        return int(trialfiles.read_text(path, limit=64).strip())
     except (OSError, ValueError):
         return None
 
