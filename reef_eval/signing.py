@@ -37,7 +37,7 @@ as ``JUDGE_SIGNING_KEY``. A task whose compose file names it is a task
 whose results are signed."""
 
 FINAL_FILE = "judge_final.json"
-"""The judge's reply, saved verbatim by the verifier in its log directory."""
+"""The judge's reply, saved whole by the verifier in its log directory."""
 
 MAX_FINAL_BYTES = 64 * 1024 * 1024
 """More than any real result needs. The file is the agent's container's to

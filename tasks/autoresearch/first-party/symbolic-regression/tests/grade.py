@@ -12,7 +12,7 @@ the task has one, else the best session score), then writes:
 - ``/logs/verifier/reason.txt``: the human-readable reason
 - ``/logs/verifier/submissions.jsonl``: one ``{"t", "score"}`` line per
   submission;
-- ``/logs/verifier/judge_final.json``: the judge's reply, byte for byte.
+- ``/logs/verifier/judge_final.json``: the judge's reply, every field of it.
   This is the one reef-eval trusts: it carries the judge's signature, and
   this script runs where the agent ran, so anything else it writes could
   have been rewritten by a process the agent left behind.
