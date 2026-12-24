@@ -46,3 +46,20 @@ async def test_an_episode_is_stored_whole_or_not_at_all(tmp_path):
     with pytest.raises(Exception, match="UNIQUE"):
         await lab.run("tasks/demo", {"name": "nop"}, key="k")
     assert lab.df().empty
+
+
+async def test_a_deleted_episode_runs_again(tmp_path):
+    executor = FakeExecutor(
+        score=lambda spec: {"reward": 1.0},
+        trace=lambda spec: [TracePoint(t=0.0, score=1.0)],
+    )
+    lab = Lab(tmp_path / "lab", executor=executor)
+    first = await lab.run("tasks/demo", {"name": "nop"})
+    await lab.run("tasks/demo", {"name": "nop"})
+    assert len(executor.calls) == 1
+
+    lab.store.delete_episode(first.key)
+    await lab.run("tasks/demo", {"name": "nop"})
+
+    assert len(executor.calls) == 2
+    assert sorted(lab.df()["key"]) == [first.key, f"{first.key}#t0"]

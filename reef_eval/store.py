@@ -112,10 +112,10 @@ class Store:
     def delete_prefix(self, key_prefix: str) -> int:
         """Remove rows whose key starts with *key_prefix*.
 
-        The one sanctioned mutation: clearing a partially-written episode
-        (its trace rows) before a retry. The prefix is matched literally, so
-        a key containing ``*``, ``?`` or ``[`` clears its own rows and no
-        other episode's.
+        The prefix is matched literally, so a key containing ``*``, ``?`` or
+        ``[`` clears its own rows and no other episode's. It is still a
+        prefix: ``delete_prefix("run1")`` also removes ``run10``. To remove
+        one episode, use :meth:`delete_episode`.
         """
         with self._lock:
             try:
@@ -123,6 +123,27 @@ class Store:
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()  # as in put_many: leave nothing pending
+                raise
+            return count
+
+    def delete_episode(self, key: str) -> int:
+        """Remove one episode: the row stored under *key* and its trace rows
+        (``<key>#...``). Returns how many rows went.
+
+        This is how an episode is run again in place: with its row gone, the
+        next ``Lab.run`` for the key executes instead of skipping. Unlike
+        ``delete_prefix(key)`` it leaves other episodes alone when their keys
+        merely begin the same way (``run1`` and ``run10``).
+        """
+        with self._lock:
+            try:
+                count = self._conn.execute(
+                    "DELETE FROM results WHERE key = ?", (key,)
+                ).rowcount
+                count += self._delete_prefix(f"{key}#")
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
                 raise
             return count
 
