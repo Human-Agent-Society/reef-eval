@@ -40,7 +40,16 @@ class Lab:
         *,
         executor: Executor | None = None,
         concurrency: int = 4,
+        retry_errors: bool = False,
     ):
+        """``retry_errors`` runs an episode again when its stored row holds
+        an error and no reward: something broke before anything was
+        measured (an image that failed to build, a judge that never came
+        up). By default such a row is a result like any other and is
+        skipped. An episode that has a reward is never run again, error or
+        not: being stopped at the deadline records an error too, and that
+        is a normal ending.
+        """
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -48,6 +57,7 @@ class Lab:
 
         self.store = Store(self.root / "results.sqlite")
         self.executor: Executor = executor or HarborExecutor(self.root / "trials")
+        self.retry_errors = retry_errors
         self._semaphore = asyncio.Semaphore(concurrency)
         # In-flight episode deduplication: the first caller for a key runs the
         # executor; concurrent callers with the same key await its result
@@ -108,7 +118,8 @@ class Lab:
         key = key or self._default_key(spec, tags)
 
         existing = self.store.get(key)
-        if existing is not None:
+        retrying = existing is not None and self._should_retry(existing)
+        if existing is not None and not retrying:
             logger.info("skip %s (already recorded)", key)
             return existing
 
@@ -129,7 +140,14 @@ class Lab:
 
         try:
             async with self._semaphore:
-                logger.info("run %s", key)
+                if retrying:
+                    logger.info("retry %s (stored an error and no reward)", key)
+                    # Gone before the new attempt starts: if that attempt
+                    # dies with the process, the episode is simply not
+                    # recorded, as for any crash.
+                    self.store.delete_episode(key)
+                else:
+                    logger.info("run %s", key)
                 result = await self.executor.execute(spec)
 
             trace_rows = [
@@ -155,6 +173,7 @@ class Lab:
                     **tags,
                     **used,
                     **({"error": result.error} if result.error else {}),
+                    **({"error_type": result.error_type} if result.error_type else {}),
                     **(
                         {"agent_exit_code": result.agent_exit_code}
                         if result.agent_exit_code
@@ -219,6 +238,16 @@ class Lab:
         return self.store.df(kind)
 
     # -------------------------------------------------------------- helpers
+
+    def _should_retry(self, row: Row) -> bool:
+        """Whether a stored row is a failure this Lab was asked to run again:
+        it recorded an error and nothing was scored.
+
+        Either tag marks an error. A failure can carry a type and an empty
+        message, and it is no less a failure for that.
+        """
+        failed = "error" in row.tags or "error_type" in row.tags
+        return self.retry_errors and failed and not row.rewards
 
     def _warn_if_no_judge(self, task: str, budget: Budget) -> None:
         """Warn when a submission cap is set on a task that has no judge.
