@@ -164,3 +164,26 @@ def test_a_failed_commit_leaves_nothing_pending(store):
     store._conn.fail = False
     store.put(row(key="e2"))
     assert store.get("e1") is None  # the failed batch did not ride along
+
+
+def test_a_failed_delete_leaves_nothing_pending(store):
+    import sqlite3
+
+    class FailingCommit:
+        def __init__(self, conn):
+            self._conn = conn
+            self.fail = True
+
+        def commit(self):
+            if self.fail:
+                raise sqlite3.OperationalError("database is locked")
+            self._conn.commit()
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    store.put(row(key="e1#t0", kind="trace"))
+    store._conn = FailingCommit(store._conn)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        store.delete_prefix("e1#")
+    assert store.get("e1#t0") is not None  # the delete did not half-happen
