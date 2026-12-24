@@ -94,3 +94,47 @@ def test_ports_handed_out_together_are_distinct():
     ports = _free_ports(500)
     assert len(ports) == 500
     assert len(set(ports)) == 500
+
+
+async def test_the_deadline_stops_everything_the_command_started(tmp_path):
+    """A subshell or a pipeline leaves the shell with children. Killing only the
+    shell at the deadline would let them run on past the budget."""
+    import time
+
+    marker = tmp_path / "survived"
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    row = await lab.run(
+        TEMPLATE,
+        {
+            "command": f"(sleep 2; touch {marker}); true",
+            "override_timeout_sec": 0.5,
+        },
+    )
+    assert "error" not in row.tags  # the budget running out is a normal ending
+    time.sleep(2.5)
+    assert not marker.exists()
+
+
+async def test_a_background_worker_does_not_outlive_the_command(tmp_path):
+    import time
+
+    marker = tmp_path / "survived"
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    await lab.run(
+        TEMPLATE,
+        {
+            "command": f"(sleep 1; touch {marker}) >/dev/null 2>&1 &",
+            "override_timeout_sec": 10,
+        },
+    )
+    time.sleep(1.5)
+    assert not marker.exists()
+
+
+async def test_a_failing_command_reports_its_exit_code_and_stderr(tmp_path):
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    row = await lab.run(
+        TEMPLATE, {"command": "echo broke >&2; exit 3", "override_timeout_sec": 10}
+    )
+    assert "exited 3" in row.tags["error"]
+    assert "broke" in row.tags["error"]

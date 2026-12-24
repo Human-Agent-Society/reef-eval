@@ -22,10 +22,12 @@ The judge and verifier never see it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -286,30 +288,23 @@ class LocalExecutor:
             _start_judge, judge_dir, data_dir, judge_log
         )
         try:
+            returncode, stderr = await asyncio.to_thread(
+                _run_command,
+                command,
+                {
+                    **os.environ,
+                    "JUDGE_URL": judge_url,
+                    "BUDGET_SEC": str(budget),
+                    **state_env,  # a stream's carried state, if any
+                    # Budget signals (REEF_EVAL_MAX_TOKENS, ...) the command may pace on.
+                    **spec.agent.get("env", {}),
+                },
+                float(budget),
+            )
             error = None
-            try:
-                proc = await asyncio.to_thread(
-                    subprocess.run,
-                    command,
-                    shell=True,
-                    env={
-                        **os.environ,
-                        "JUDGE_URL": judge_url,
-                        "BUDGET_SEC": str(budget),
-                        **state_env,  # a stream's carried state, if any
-                        # Budget signals (REEF_EVAL_MAX_TOKENS, ...) the command may pace on.
-                        **spec.agent.get("env", {}),
-                    },
-                    timeout=float(budget),
-                    capture_output=True,
-                    text=True,
-                )
-                if proc.returncode != 0:
-                    error = (
-                        f"agent command exited {proc.returncode}: {proc.stderr[-500:]}"
-                    )
-            except subprocess.TimeoutExpired:
-                pass  # budget spent: a normal ending
+            # None is the budget spent: a normal ending.
+            if returncode not in (None, 0):
+                error = f"agent command exited {returncode}: {stderr[-500:]}"
 
             token = (data_dir / ".verifier_token").read_text()
             final = await asyncio.to_thread(_get_json, f"{verifier_url}/final", token)
@@ -328,6 +323,46 @@ class LocalExecutor:
             error=error,
             usage={"n_submissions": float(len(submissions))},
         )
+
+
+def _run_command(
+    command: str, env: dict[str, str], timeout_sec: float
+) -> tuple[int | None, str]:
+    """Run the agent's shell command; returns ``(exit code, stderr)``.
+
+    The exit code is ``None`` when the budget ran out. The command gets its
+    own process group, and the whole group is killed when it ends either
+    way: killing only the shell would leave everything it started (``a; b``,
+    ``cd x && python y``, a backgrounded worker) running past the deadline.
+    """
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _, stderr = proc.communicate(timeout=timeout_sec)
+        return proc.returncode, stderr
+    except subprocess.TimeoutExpired:
+        return None, ""
+    finally:
+        _kill_group(proc)
+        # Reap the shell and close its pipes. The group is dead, so this
+        # returns at once.
+        proc.communicate()
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill *proc* and every process still in its group."""
+    if hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:  # pragma: no cover - Windows has no process groups to signal
+        proc.kill()
 
 
 def _start_judge(
