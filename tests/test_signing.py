@@ -8,6 +8,7 @@ the same ground without Docker.
 
 import importlib.util
 import json
+import os
 import time
 import urllib.request
 from pathlib import Path
@@ -123,6 +124,32 @@ def test_an_enormous_file_is_refused_unread(tmp_path, monkeypatch):
     monkeypatch.setattr(signing, "MAX_FINAL_BYTES", 100)
     write(tmp_path, json.dumps(signed()) + " " * 200)
     with pytest.raises(signing.UntrustedResult, match="too large"):
+        signing.read_final(tmp_path, KEY, 990.0, 1010.0)
+
+
+def test_a_link_where_the_result_should_be_is_not_followed(tmp_path):
+    # The agent's container writes this directory. A link there would be
+    # resolved on the host: to another episode's signed result, or to
+    # /dev/zero, which never ends.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real = write(elsewhere, signed())
+    assert signing.read_final(elsewhere, KEY, 990.0, 1010.0)["reward"] == 0.5
+    verifier = tmp_path / "verifier"
+    verifier.mkdir()
+    (verifier / signing.FINAL_FILE).symlink_to(real / signing.FINAL_FILE)
+    with pytest.raises(signing.UntrustedResult):
+        signing.read_final(verifier, KEY, 990.0, 1010.0)
+    (verifier / signing.FINAL_FILE).unlink()
+    (verifier / signing.FINAL_FILE).symlink_to("/dev/zero")
+    with pytest.raises(signing.UntrustedResult):
+        signing.read_final(verifier, KEY, 990.0, 1010.0)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_a_pipe_where_the_result_should_be_does_not_hang_the_run(tmp_path):
+    os.mkfifo(tmp_path / signing.FINAL_FILE)
+    with pytest.raises(signing.UntrustedResult, match="regular file"):
         signing.read_final(tmp_path, KEY, 990.0, 1010.0)
 
 

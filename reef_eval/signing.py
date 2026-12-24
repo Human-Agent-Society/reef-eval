@@ -27,6 +27,7 @@ import hmac
 import json
 import os
 import secrets
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,26 @@ def is_signed_task(task_dir: Path) -> bool:
         return False
 
 
+def _read_regular_file(path: Path) -> bytes:
+    """The bytes of *path*, if it is an ordinary file of a sane size.
+
+    The agent's container decides what is at this path. A symlink there
+    would be followed on the host (to ``/dev/zero``, say, which never ends),
+    and a FIFO would block the read for good, so neither is opened: the link
+    is refused, and the file is opened without blocking and checked to be a
+    regular file before a bounded read.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    with os.fdopen(descriptor, "rb") as file:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise UntrustedResult(f"{FINAL_FILE} is not a regular file")
+        data = file.read(MAX_FINAL_BYTES + 1)
+    if len(data) > MAX_FINAL_BYTES:
+        raise UntrustedResult(f"{FINAL_FILE} is too large to be a result")
+    return data
+
+
 def read_final(
     verifier_dir: Path,
     key: str,
@@ -124,11 +145,8 @@ def read_final(
     assumed: whatever it holds, the outcome is a result or this one
     exception.
     """
-    path = verifier_dir / FINAL_FILE
     try:
-        if path.stat().st_size > MAX_FINAL_BYTES:
-            raise UntrustedResult(f"{FINAL_FILE} is too large to be a result")
-        result = json.loads(path.read_text())
+        result = json.loads(_read_regular_file(verifier_dir / FINAL_FILE))
     except OSError as error:
         raise UntrustedResult(f"no {FINAL_FILE} from the verifier") from error
     except (ValueError, RecursionError) as error:
