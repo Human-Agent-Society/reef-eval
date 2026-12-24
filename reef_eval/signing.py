@@ -33,6 +33,10 @@ whose results are signed."""
 FINAL_FILE = "judge_final.json"
 """The judge's reply, saved verbatim by the verifier in its log directory."""
 
+MAX_FINAL_BYTES = 64 * 1024 * 1024
+"""More than any real result needs. The file is the agent's container's to
+write, so its size is not taken on trust either."""
+
 CLOCK_SLACK_SEC = 5.0
 """How far the judge's clock may differ from this process's. They are the
 same clock under Docker on Linux; a Docker Desktop VM can drift a little."""
@@ -100,6 +104,8 @@ def read_final(
     """
     path = verifier_dir / FINAL_FILE
     try:
+        if path.stat().st_size > MAX_FINAL_BYTES:
+            raise UntrustedResult(f"{FINAL_FILE} is too large to be a result")
         result = json.loads(path.read_text())
     except OSError as error:
         raise UntrustedResult(f"no {FINAL_FILE} from the verifier") from error

@@ -96,6 +96,7 @@ class HarborExecutor:
         # Compose reads the environment to start that judge.
         signed = _signs_results(Path(spec.task), overrides)
         key = signing.judge_key() if signed else ""
+        judge = signing.judge_id(Path(spec.task)) if signed else None
 
         started = time.time()
         trial = await Trial.create(config)
@@ -106,13 +107,18 @@ class HarborExecutor:
         failure = result.exception_info
         error = failure.exception_message if failure is not None else None
         error_type = failure.exception_type if failure is not None else None
-        trace = tuple(load_trace(trial.paths.trial_dir))
-        if signed:
+        trace: tuple[TracePoint, ...]
+        if not signed:
+            trace = tuple(load_trace(trial.paths.trial_dir))
+        else:
+            # The log on disk is not read at all here: it sits beside the
+            # reward file, as rewritable as that is. The signed reply
+            # carries the submissions too.
             rewards, trace, error, error_type = _trusted_outcome(
                 trial.paths.trial_dir / "verifier",
                 key,
                 (started, ended),
-                judge=signing.judge_id(Path(spec.task)),
+                judge=judge,
                 claimed=dict(rewards),
                 error=error,
                 error_type=error_type,

@@ -118,6 +118,14 @@ def test_a_result_from_another_tasks_judge_is_refused(tmp_path):
             signing.read_final(write(tmp_path, other), KEY, 990.0, 1010.0, judge=mine)
 
 
+def test_an_enormous_file_is_refused_unread(tmp_path, monkeypatch):
+    """The agent's container wrote the file, so it can be any size."""
+    monkeypatch.setattr(signing, "MAX_FINAL_BYTES", 100)
+    write(tmp_path, json.dumps(signed()) + " " * 200)
+    with pytest.raises(signing.UntrustedResult, match="too large"):
+        signing.read_final(tmp_path, KEY, 990.0, 1010.0)
+
+
 def test_a_missing_result_is_refused(tmp_path):
     with pytest.raises(signing.UntrustedResult, match="no judge_final.json"):
         signing.read_final(tmp_path, KEY, 0.0, 1.0)
