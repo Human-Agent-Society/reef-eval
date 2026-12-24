@@ -94,3 +94,94 @@ def test_ports_handed_out_together_are_distinct():
     ports = _free_ports(500)
     assert len(ports) == 500
     assert len(set(ports)) == 500
+
+
+async def test_the_deadline_stops_everything_the_command_started(tmp_path):
+    """A subshell or a pipeline leaves the shell with children. Killing only the
+    shell at the deadline would let them run on past the budget."""
+    import time
+
+    marker = tmp_path / "survived"
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    row = await lab.run(
+        TEMPLATE,
+        {
+            "command": f"(sleep 2; touch {marker}); true",
+            "override_timeout_sec": 0.5,
+        },
+    )
+    assert "error" not in row.tags  # the budget running out is a normal ending
+    time.sleep(2.5)
+    assert not marker.exists()
+
+
+async def test_a_background_worker_does_not_outlive_the_command(tmp_path):
+    import time
+
+    marker = tmp_path / "survived"
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    await lab.run(
+        TEMPLATE,
+        {
+            # Deliberately not redirected: the worker inherits the command's
+            # output, which must not be what keeps the run waiting.
+            "command": f"(sleep 1; touch {marker}) &",
+            "override_timeout_sec": 10,
+        },
+    )
+    time.sleep(1.5)
+    assert not marker.exists()
+
+
+async def test_a_failing_command_reports_its_exit_code_and_stderr(tmp_path):
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    row = await lab.run(
+        TEMPLATE, {"command": "echo broke >&2; exit 3", "override_timeout_sec": 10}
+    )
+    assert "exited 3" in row.tags["error"]
+    assert "broke" in row.tags["error"]
+
+
+async def test_a_process_that_left_the_group_cannot_hold_the_run_open(tmp_path):
+    """A child in its own session survives the group kill. It must not also
+    stall grading by holding the command's output open."""
+    import time
+
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    started = time.monotonic()
+    row = await lab.run(
+        TEMPLATE,
+        {
+            "command": "setsid sleep 5 & sleep 30",
+            "override_timeout_sec": 0.5,
+        },
+    )
+    assert time.monotonic() - started < 3
+    assert row.rewards == {"reward": 0.0}
+
+
+async def test_a_command_that_exits_is_not_kept_waiting_by_its_children(tmp_path):
+    import time
+
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    started = time.monotonic()
+    await lab.run(TEMPLATE, {"command": "sleep 5 &", "override_timeout_sec": 30})
+    assert time.monotonic() - started < 3
+
+
+async def test_output_that_is_not_utf8_does_not_cost_the_grade(tmp_path):
+    """Half a UTF-8 character on stderr, then the deadline or a failure:
+    the episode still gets its row."""
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    timed_out = await lab.run(
+        TEMPLATE,
+        {"command": "printf '\\303' >&2; sleep 30", "override_timeout_sec": 0.5},
+    )
+    assert timed_out.rewards == {"reward": 0.0}
+    assert "error" not in timed_out.tags
+
+    failed = await lab.run(
+        TEMPLATE,
+        {"command": "printf 'bad \\303' >&2; exit 2", "override_timeout_sec": 10},
+    )
+    assert "exited 2" in failed.tags["error"]
