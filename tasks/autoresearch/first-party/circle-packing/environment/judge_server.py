@@ -31,9 +31,10 @@ Agent port (``PORT``, default 8082), the URL handed to the agent as
   agent cannot trigger or observe hidden evaluation.
 - ``GET /health``: liveness.
 
-Verifier port (``VERIFIER_PORT``, default ``PORT + 1``), reachable
-only by the trusted verifier (via network topology in containers, via
-filesystem-hidden token locally):
+Verifier port (``VERIFIER_PORT``, default ``PORT + 1``), meant for the
+verifier. In containers the agent can reach it too, so nothing it serves
+in the clear is secret (see the sealed final grade below); locally the
+token is hidden by the filesystem:
 
 - ``GET /final``: ``{"reward", "reason", "best_n", "submissions"}``,
   the final judgment (final.py on the best submission if present, else the
