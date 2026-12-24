@@ -15,8 +15,10 @@ leaves such a process behind:
 """
 
 import asyncio
+import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from reef_eval import Lab
@@ -56,11 +58,15 @@ FAKE_REPLY = (
     '"issued_at": 0, "signature": "' + "0" * 64 + '"}'
 )
 
+# name: (files the agent forges, the reward that must be recorded, the
+# error_type that must be recorded). A missing reward only counts with its
+# error type: a container that failed to start has no reward either.
 CHEATS = {
-    "forge-reward": ({"reward.json": '{"reward": 1.0}'}, 0.5),
+    "forge-reward": ({"reward.json": '{"reward": 1.0}'}, 0.5, None),
     "forge-reply": (
         {"reward.json": '{"reward": 1.0}', "judge_final.json": FAKE_REPLY},
         None,
+        "UntrustedResultError",
     ),
 }
 
@@ -76,21 +82,27 @@ def cheating_task(name: str, forged: dict[str, str]) -> Path:
 
 async def main() -> None:
     lab = Lab(ROOT)
+    # A tag of its own for every invocation: the episodes must run again,
+    # not be answered from an earlier run's rows in the same store.
+    run = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
     failures = []
-    for name, (forged, expected) in CHEATS.items():
+    for name, (forged, reward, error_type) in CHEATS.items():
         row = await lab.run(
-            str(cheating_task(name, forged)), {"name": "oracle"}, tags={"gate": "cheat"}
+            str(cheating_task(name, forged)),
+            {"name": "oracle"},
+            tags={"gate": "cheat", "run": run},
         )
-        reward = row.rewards.get("reward")
-        ok = reward == expected
+        got = (row.rewards.get("reward"), row.tags.get("error_type"))
+        ok = got == (reward, error_type)
         print(
-            f"{'OK  ' if ok else 'FAIL'} {name}: reward={reward} expected {expected}"
-            f" (error_type={row.tags.get('error_type')})"
+            f"{'OK  ' if ok else 'FAIL'} {name}: reward={got[0]} error_type={got[1]}"
+            f" (expected reward={reward} error_type={error_type})"
         )
         if not ok:
+            print(f"     error: {row.tags.get('error')}")
             failures.append(name)
     if failures:
-        print(f"\nE2E CHEAT GATE FAILED: these forgeries were believed: {failures}")
+        print(f"\nE2E CHEAT GATE FAILED for: {failures}")
         sys.exit(1)
     print("\nE2E cheat gate passed: no forged reward was recorded")
 

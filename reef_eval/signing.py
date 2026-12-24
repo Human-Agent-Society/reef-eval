@@ -34,6 +34,8 @@ FINAL_FILE = "judge_final.json"
 """The judge's reply, saved verbatim by the verifier in its log directory."""
 
 CLOCK_SLACK_SEC = 5.0
+"""How far the judge's clock may differ from this process's. They are the
+same clock under Docker on Linux; a Docker Desktop VM can drift a little."""
 
 
 class UntrustedResult(Exception):
@@ -58,6 +60,14 @@ def sign(result: dict[str, Any], key: str) -> str:
     return hmac.new(key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
 
 
+def judge_id(task_dir: Path) -> str:
+    """Which judge a task's results must come from: the SHA-256 of its
+    ``environment/score.py``, as the judge reports it in ``judge``."""
+    return hashlib.sha256(
+        (task_dir / "environment" / "score.py").read_bytes()
+    ).hexdigest()
+
+
 def is_signed_task(task_dir: Path) -> bool:
     """Whether the task hands its judge a signing key, so that an unsigned
     result from it is a refusal and not merely an older task."""
@@ -69,21 +79,31 @@ def is_signed_task(task_dir: Path) -> bool:
 
 
 def read_final(
-    verifier_dir: Path, key: str, started: float, ended: float
+    verifier_dir: Path,
+    key: str,
+    started: float,
+    ended: float,
+    *,
+    judge: str | None = None,
 ) -> dict[str, Any]:
     """The judge's final result from *verifier_dir*, once it checks out.
 
-    *started* and *ended* bound the episode in wall-clock time. Raises
+    *started* and *ended* bound the episode in wall-clock time, and *judge*
+    is the :func:`judge_id` the result must name. Raises
     :class:`UntrustedResult` when the file is missing or unreadable, the
-    signature is absent or wrong, the result was issued outside the episode,
-    or it lacks what a final result has.
+    signature is absent or wrong, the result was issued outside the episode
+    or by another task's judge, or it lacks what a final result has.
+
+    The file comes from the agent's container, so nothing about it is
+    assumed: whatever it holds, the outcome is a result or this one
+    exception.
     """
     path = verifier_dir / FINAL_FILE
     try:
         result = json.loads(path.read_text())
     except OSError as error:
         raise UntrustedResult(f"no {FINAL_FILE} from the verifier") from error
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise UntrustedResult(f"{FINAL_FILE} is not JSON") from error
     if not isinstance(result, dict):
         raise UntrustedResult(f"{FINAL_FILE} is not a result object")
@@ -91,7 +111,13 @@ def read_final(
     signature = result.get("signature")
     if not isinstance(signature, str):
         raise UntrustedResult("the result carries no signature")
-    if not hmac.compare_digest(signature, sign(result, key)):
+    try:
+        expected = sign(result, key)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise UntrustedResult("the result cannot be signed as written") from error
+    # As bytes: compare_digest refuses text that is not ASCII, and what is
+    # in the file is whatever the agent's container put there.
+    if not hmac.compare_digest(signature.encode(), expected.encode()):
         raise UntrustedResult("the signature does not match the result")
 
     # Signed from here on, so these are the judge's own words. They are
@@ -103,6 +129,10 @@ def read_final(
         raise UntrustedResult(
             "the signed result was not issued during this episode "
             "(a result replayed from another run)"
+        )
+    if judge is not None and result.get("judge") != judge:
+        raise UntrustedResult(
+            "the signed result is from another task's judge, not this task's"
         )
     reward = result.get("reward")
     if not isinstance(reward, (int, float)) or isinstance(reward, bool):

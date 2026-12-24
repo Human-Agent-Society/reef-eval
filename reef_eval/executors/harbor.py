@@ -112,6 +112,7 @@ class HarborExecutor:
                 trial.paths.trial_dir / "verifier",
                 key,
                 (started, ended),
+                judge=signing.judge_id(Path(spec.task)),
                 claimed=dict(rewards),
                 error=error,
                 error_type=error_type,
@@ -149,6 +150,7 @@ def _trusted_outcome(
     key: str,
     window: tuple[float, float],
     *,
+    judge: str | None = None,
     claimed: dict[str, Any],
     error: str | None,
     error_type: str | None,
@@ -160,7 +162,7 @@ def _trusted_outcome(
     signed result replaces it, and without one there is no reward at all.
     """
     try:
-        final = signing.read_final(verifier_dir, key, *window)
+        final = signing.read_final(verifier_dir, key, *window, judge=judge)
     except signing.UntrustedResult as untrusted:
         if error is not None and not claimed:
             # The trial failed before anything was graded. That is its own

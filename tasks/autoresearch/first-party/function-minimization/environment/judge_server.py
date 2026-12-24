@@ -62,7 +62,9 @@ themselves. When ``JUDGE_SIGNING_KEY`` is set (reef-eval passes a key that
 exists only on the host and in this container), ``/final`` adds
 ``issued_at`` and a ``signature``: an HMAC-SHA256 over the rest of the
 result. The host recomputes it, so a result that was edited, invented, or
-copied from an earlier episode is refused instead of recorded.
+copied from an earlier episode is refused instead of recorded. The result
+also names its judge (``judge``: the SHA-256 of ``score.py``), so one
+task's signed result cannot stand in for another's.
 
 Environment: ``JUDGE_SIGNING_KEY`` (optional, see above), ``PORT`` (default 8082), ``VERIFIER_PORT`` (default
 ``PORT + 1``), ``JUDGE_DIR`` (where score.py etc. live; defaults to this
@@ -89,6 +91,11 @@ DEFAULT_MAX_SUBMISSION_BYTES = 64 * 1024 * 1024
 # Taken out of the environment at once: score.py may start processes, and
 # they have no business inheriting it.
 SIGNING_KEY = os.environ.pop("JUDGE_SIGNING_KEY", "")
+
+
+# Which judge this is: the digest of its scoring rule. The host computes the
+# same from the task directory.
+JUDGE_ID = hashlib.sha256((JUDGE_DIR / "score.py").read_bytes()).hexdigest()
 
 
 def sign(result: dict, key: str) -> str:
@@ -207,6 +214,7 @@ class Judge:
             # Wall-clock time, so the host can tell this episode's result
             # from one issued during an earlier episode.
             result["issued_at"] = time.time()
+            result["judge"] = JUDGE_ID
             if SIGNING_KEY:
                 result["signature"] = sign(result, SIGNING_KEY)
             with self.lock:

@@ -85,8 +85,9 @@ verifier writes down. So the judge **signs** its final result: reef-eval
 makes a key on the host and the task's `docker-compose.yaml` passes it to
 the judge alone (`JUDGE_SIGNING_KEY: "${REEF_EVAL_JUDGE_KEY:-}"`). The
 verifier saves the judge's reply as it came, and reef-eval records the
-reward only after checking the signature and that the result was issued
-during this episode. A reward that fails the check is not recorded; the
+reward only after checking the signature, that the result was issued
+during this episode, and that it names this task's judge (the digest of
+`score.py`). A reward that fails the check is not recorded; the
 row carries `error_type = UntrustedResultError` instead. Keep that line in
 your compose file. `scripts/e2e_cheat.py` runs agents that try the forgery
 against real containers.

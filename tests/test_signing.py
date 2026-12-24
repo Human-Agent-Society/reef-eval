@@ -76,6 +76,10 @@ def test_the_judge_and_the_host_sign_alike():
         (lambda r: {k: v for k, v in r.items() if k != "signature"}, "no signature"),
         (lambda r: {**r, "signature": "0" * 64}, "does not match"),
         (lambda r: {**r, "signature": 7}, "no signature"),
+        # compare_digest raises on text that is not ASCII; that must be a
+        # refusal like any other, not a crash that loses the episode's row.
+        (lambda r: {**r, "signature": "\u00e9" * 64}, "does not match"),
+        (lambda r: "[" * 100_000, "not JSON"),
         (lambda r: [r], "not a result object"),
         (lambda r: "{not json", "not JSON"),
     ],
@@ -100,6 +104,18 @@ def test_a_result_from_an_earlier_episode_is_refused(tmp_path):
         signing.read_final(kept, KEY, 2000.0, 2600.0)
     with pytest.raises(signing.UntrustedResult, match="replayed"):
         signing.read_final(kept, KEY, 100.0, 900.0)
+
+
+def test_a_result_from_another_tasks_judge_is_refused(tmp_path):
+    """Every judge in the process signs with the same key, so the result
+    says which judge it is and the host checks it is this task's."""
+    mine = signing.judge_id(TEMPLATE)
+    ok = write(tmp_path, signed(judge=mine))
+    assert signing.read_final(ok, KEY, 990.0, 1010.0, judge=mine)["reward"] == 0.5
+
+    for other in (signed(judge="0" * 64), signed()):
+        with pytest.raises(signing.UntrustedResult, match="another task"):
+            signing.read_final(write(tmp_path, other), KEY, 990.0, 1010.0, judge=mine)
 
 
 def test_a_missing_result_is_refused(tmp_path):
@@ -215,7 +231,9 @@ def test_a_judge_given_a_key_signs_what_the_verifier_saves(tmp_path, monkeypatch
     verifier_dir.mkdir()
     (verifier_dir / signing.FINAL_FILE).write_text(json.dumps(reply))
 
-    result = signing.read_final(verifier_dir, KEY, started, time.time())
+    result = signing.read_final(
+        verifier_dir, KEY, started, time.time(), judge=signing.judge_id(TEMPLATE)
+    )
     assert result["reward"] == 0.5
     assert [s["score"] for s in result["submissions"]] == [0.5]
 
@@ -260,3 +278,23 @@ def test_the_key_does_not_stay_in_the_judges_environment(tmp_path, monkeypatch):
         proc.kill()
         proc.wait()
     assert scored["score"] == 1.0, "score.py could read the signing key"
+
+
+async def test_a_local_command_never_sees_the_signing_key(tmp_path, monkeypatch):
+    """One process can run a container episode and a local one. The key the
+    first leaves in the environment must not reach the second's command,
+    which could sign whatever it liked with it."""
+    from reef_eval import Lab
+    from reef_eval.executors import LocalExecutor
+
+    monkeypatch.setenv(signing.KEY_VARIABLE, KEY)
+    seen = tmp_path / "seen"
+    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
+    await lab.run(
+        str(TEMPLATE),
+        {
+            "command": f'echo "key=${{{signing.KEY_VARIABLE}:-none}}" > {seen}',
+            "override_timeout_sec": 10,
+        },
+    )
+    assert seen.read_text().strip() == "key=none"
