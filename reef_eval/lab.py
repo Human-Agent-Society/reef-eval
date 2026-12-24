@@ -176,6 +176,10 @@ class Lab:
             # Nothing has been stored, so the store stays duplicate-free.
             if not in_flight.done():
                 in_flight.set_exception(exc)
+                # With no concurrent caller waiting, nobody reads the future,
+                # and asyncio would log "exception was never retrieved" for a
+                # failure this caller is about to receive anyway.
+                in_flight.exception()
             raise
         finally:
             # Single await-free dict op: atomic in one asyncio task, and
@@ -187,8 +191,25 @@ class Lab:
 
         Each entry is a kwargs dict for :meth:`run`. Order of results matches
         the order of calls.
+
+        An episode that raises does not stop the others: every call runs to
+        its end and stores its row first, and then the first failure is
+        raised. Re-running the same calls therefore repeats only what failed.
         """
-        return list(await asyncio.gather(*(self.run(**call) for call in calls)))
+        results = await asyncio.gather(
+            *(self.run(**call) for call in calls), return_exceptions=True
+        )
+        failures = [r for r in results if isinstance(r, BaseException)]
+        if failures:
+            logger.error(
+                "%d of %d episode(s) raised; the other %d are stored. First: %r",
+                len(failures),
+                len(calls),
+                len(calls) - len(failures),
+                failures[0],
+            )
+            raise failures[0]
+        return [r for r in results if not isinstance(r, BaseException)]
 
     # -------------------------------------------------------------- queries
 
