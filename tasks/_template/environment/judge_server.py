@@ -232,11 +232,13 @@ _write_private(DATA_DIR / ".verifier_token", VERIFIER_TOKEN)
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _reply(self, code: int, payload: dict) -> None:
+    def _reply(self, code: int, payload: dict, headers: dict | None = None) -> None:
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -293,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
         """Reply without reading the body, then drop the connection: the
         unread body would otherwise be parsed as the next request."""
         self.close_connection = True
-        self._reply(code, payload)
+        self._reply(code, payload, {"Connection": "close"})
 
     def log_message(self, *args):
         pass  # keep container logs quiet

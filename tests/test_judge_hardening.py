@@ -387,6 +387,28 @@ def test_a_submission_cannot_park_the_corpus_in_kernel_ipc(compression_judge):
         remove_shm(key)
 
 
+@needs_linux
+def test_a_submission_cannot_use_the_kernel_keyring(compression_judge):
+    """The user keyring holds bytes per user, outside every process and
+    directory, so it would survive the cleanup too."""
+    judge, _ = compression_judge
+    add_key = {"x86_64": 248, "aarch64": 217}.get(os.uname().machine)
+    if add_key is None:
+        pytest.skip("no syscall number for this machine")
+    result = _submit(
+        judge,
+        "import ctypes, sys\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        f"made = libc.syscall({add_key}, b'user', b'reef-eval-test', b'x', 1, -4)\n"
+        "if made < 0 and ctypes.get_errno() == 1:\n"
+        "    raise SystemExit('add_key refused')\n"
+        "sys.stdout.write(PAYLOAD)\n",
+        CORPUS,
+    )
+    assert result["score"] == 0.0, result
+    assert "add_key refused" in result["reason"]
+
+
 def ctypes_shmget(key: int) -> int:
     """The id of an existing segment under *key*, or -1."""
     import ctypes

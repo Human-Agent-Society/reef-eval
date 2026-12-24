@@ -19,8 +19,8 @@ Walls:
      line runs. It cannot open a socket, so it cannot post the corpus to a
      listener in the agent's own container, which shares a network with the
      judge, or to the judge's own ports; and it cannot create System V or
-     POSIX IPC objects, which outlive the process that made them and belong
-     to no directory. The filter needs no privilege, so it holds in the
+     POSIX IPC objects or kernel keys, which outlive the process that made
+     them and belong to no directory. The filter needs no privilege, so it holds in the
      test suite and under ``--local`` as well as in the judge container.
   2. A dedicated unprivileged user. Files that user leaves in the shared
      scratch directories are deleted after each run, and the judge keeps
@@ -65,7 +65,8 @@ SHARED_SCRATCH = ("/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue", "/run/lock")
 
 
 # System calls the decompressor may not make, by architecture: opening a
-# socket (io_uring can open one too), and creating System V or POSIX IPC.
+# socket (io_uring can open one too), creating System V or POSIX IPC, and
+# the kernel keyring, which stores bytes per user outside any process.
 _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
 _BLOCKED_SYSCALLS = {
     "x86_64": {
@@ -75,6 +76,9 @@ _BLOCKED_SYSCALLS = {
         "msgget": 68,
         "semget": 64,
         "mq_open": 240,
+        "add_key": 248,
+        "request_key": 249,
+        "keyctl": 250,
     },
     "aarch64": {
         "socket": 198,
@@ -83,6 +87,9 @@ _BLOCKED_SYSCALLS = {
         "msgget": 186,
         "semget": 190,
         "mq_open": 180,
+        "add_key": 217,
+        "request_key": 218,
+        "keyctl": 219,
     },
 }
 
@@ -223,7 +230,13 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
             "extra_groups": [],
             # Nothing of the judge's environment, and temp files in the
             # directory that is about to be deleted.
-            "env": {"PATH": os.defpath, "HOME": cwd, "TMPDIR": cwd},
+            # LANG keeps its output UTF-8, as the judge's own would be.
+            "env": {
+                "PATH": os.defpath,
+                "HOME": cwd,
+                "TMPDIR": cwd,
+                "LANG": "C.UTF-8",
+            },
         }
     # Output goes to files, not pipes: reading a pipe to its end means
     # waiting for every process that inherited it, and a detached child the
