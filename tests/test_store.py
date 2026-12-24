@@ -109,18 +109,18 @@ def test_put_many_clears_a_prefix_in_the_same_transaction(store):
     store.put(row(key="e1#t0", kind="trace", rewards={"score": 0.1}))
     store.put_many(
         [row(key="e1#t0", kind="trace", rewards={"score": 0.9}), row(key="e1")],
-        clear_prefix="e1#",
+        clear_traces_of="e1",
     )
     assert store.get("e1#t0").rewards == {"score": 0.9}
     assert store.get("e1") is not None
 
 
 def test_a_failed_put_many_keeps_what_it_would_have_cleared(store):
-    store.put(row(key="e1#stale", kind="trace"))
+    store.put(row(key="e1#t0", kind="trace"))
     store.put(row(key="e1"))
     with pytest.raises(Exception, match="UNIQUE"):
-        store.put_many([row(key="e1")], clear_prefix="e1#")
-    assert store.get("e1#stale") is not None
+        store.put_many([row(key="e1")], clear_traces_of="e1")
+    assert store.get("e1#t0") is not None
 
 
 @pytest.mark.parametrize("last", ["\ud7ff", "\U0010ffff", "#"])
@@ -187,3 +187,57 @@ def test_a_failed_delete_leaves_nothing_pending(store):
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         store.delete_prefix("e1#")
     assert store.get("e1#t0") is not None  # the delete did not half-happen
+
+
+def test_delete_episode_removes_one_episode_and_only_that_one(store):
+    """Keys that begin alike are different episodes. The documented way to
+    run one again used delete_prefix(key), which took its neighbours too."""
+    for key in ("run1", "run10", "run1-b"):
+        store.put(row(key=key))
+        store.put(row(key=f"{key}#t0", kind="trace"))
+        store.put(row(key=f"{key}#t1", kind="trace"))
+
+    assert store.delete_episode("run1") == 3
+
+    left = sorted(store.df()["key"])
+    assert left == ["run1-b", "run1-b#t0", "run1-b#t1", "run10", "run10#t0", "run10#t1"]
+    assert store.delete_episode("run1") == 0  # already gone: nothing to do
+
+
+def test_an_episode_owns_its_traces_and_not_a_lookalike_neighbour(store):
+    """Keys are free-form. ``run1#retry`` is its own episode, and so is one
+    named like a trace row; neither belongs to ``run1``."""
+    store.put(row(key="run1"))
+    store.put(row(key="run1#t0", kind="trace"))
+    store.put(row(key="run1#t12", kind="trace"))
+    neighbours = [
+        row(key="run1#retry"),
+        row(key="run1#retry#t0", kind="trace"),
+        row(key="run1#t0x"),  # an episode whose name merely looks like a trace
+        row(key="run1#t0#t0", kind="trace"),  # ...and that episode's trace
+        row(key="run1#t"),
+    ]
+    for neighbour in neighbours:
+        store.put(neighbour)
+
+    assert store.delete_episode("run1") == 3
+
+    assert sorted(store.df()["key"]) == sorted(n.key for n in neighbours)
+
+
+def test_rewriting_an_episode_clears_only_its_own_stale_traces(store):
+    """What Lab.run does when it stores an episode over leftovers."""
+    store.put(row(key="run1#t0", kind="trace"))
+    store.put(row(key="run1#retry"))
+    store.put(row(key="run1#retry#t0", kind="trace"))
+
+    store.put_many(
+        [row(key="run1#t0", kind="trace"), row(key="run1")], clear_traces_of="run1"
+    )
+
+    assert sorted(store.df()["key"]) == [
+        "run1",
+        "run1#retry",
+        "run1#retry#t0",
+        "run1#t0",
+    ]
