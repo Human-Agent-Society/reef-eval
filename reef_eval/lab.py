@@ -241,8 +241,13 @@ class Lab:
 
     def _should_retry(self, row: Row) -> bool:
         """Whether a stored row is a failure this Lab was asked to run again:
-        it recorded an error and nothing was scored."""
-        return bool(self.retry_errors and row.tags.get("error") and not row.rewards)
+        it recorded an error and nothing was scored.
+
+        Either tag marks an error. A failure can carry a type and an empty
+        message, and it is no less a failure for that.
+        """
+        failed = "error" in row.tags or "error_type" in row.tags
+        return self.retry_errors and failed and not row.rewards
 
     def _warn_if_no_judge(self, task: str, budget: Budget) -> None:
         """Warn when a submission cap is set on a task that has no judge.

@@ -123,3 +123,25 @@ def test_the_cli_flag_reaches_the_lab(tmp_path, monkeypatch):
 
     with pytest.raises(SystemExit):  # a stream's positions build on each other
         cli.main(["stream", str(task), "--agent", "oracle", "--fake", "--retry-errors"])
+
+
+async def test_a_failure_with_a_type_and_no_message_is_still_a_failure(tmp_path):
+    class Silent:
+        def __init__(self):
+            self.calls = 0
+
+        async def execute(self, spec):
+            self.calls += 1
+            if self.calls == 1:
+                return EpisodeResult(rewards={}, error="", error_type="TimeoutError")
+            return EpisodeResult(rewards={"reward": 1.0})
+
+    executor = Silent()
+    first = await Lab(tmp_path / "lab", executor=executor).run("t/a", {"name": "nop"})
+    assert first.tags["error_type"] == "TimeoutError"
+
+    lab = Lab(tmp_path / "lab", executor=executor, retry_errors=True)
+    row = await lab.run("t/a", {"name": "nop"})
+
+    assert executor.calls == 2
+    assert row.rewards == {"reward": 1.0}
