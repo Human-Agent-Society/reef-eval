@@ -20,8 +20,9 @@ Walls:
      listener in the agent's own container, which shares a network with the
      judge, or to the judge's own ports; and it cannot create System V or
      POSIX IPC objects or kernel keys, which outlive the process that made
-     them and belong to no directory. The filter needs no privilege, so it holds in the
-     test suite and under ``--local`` as well as in the judge container.
+     them and belong to no directory. The filter needs no privilege, so it
+     holds in the test suite and under ``--local`` as well as in the judge
+     container.
   2. A dedicated unprivileged user. The judge keeps the submitted
      payloads where only it can read them (``judge_server.py`` makes its
      data directory private).
@@ -247,8 +248,10 @@ def _clear_sandbox() -> None:
             raise RuntimeError("sandbox not cleared: a process will not die")
         time.sleep(0.005)
     # find, not a walk by path: a tree deeper than the longest path the
-    # system accepts is out of a path's reach, and not of find's.
-    scratch = sorted(filter(os.path.isdir, {*SHARED_SCRATCH, tempfile.gettempdir()}))
+    # system accepts is out of a path's reach, and not of find's. It does
+    # not enter a starting point that is a link, hence the real paths.
+    tops = {*SHARED_SCRATCH, tempfile.gettempdir()}
+    scratch = sorted({os.path.realpath(top) for top in tops if os.path.isdir(top)})
     _must_succeed(
         ["find", *scratch, "-ignore_readdir_race", "-uid", str(SANDBOX_UID), "-delete"]
     )
