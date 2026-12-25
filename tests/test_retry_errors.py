@@ -117,17 +117,26 @@ def test_the_cli_flag_reaches_the_lab(tmp_path, monkeypatch):
 
 
 async def test_a_failure_with_a_type_and_no_message_is_still_a_failure(tmp_path):
-    lab = Lab(tmp_path / "lab", executor=Flaky(), retry_errors=True)
-    stored = Row(
-        key="ep",
-        kind="episode",
-        task="t/a",
-        tags={"error_type": "TimeoutError"},
-        rewards={},
-    )
-    lab.store.put(stored)
-    lab.executor.calls.append("t/a")  # that was the first attempt
-
-    row = await lab.run("t/a", {"name": "nop"}, key="ep")
-
+    row = await _run_after(tmp_path, {"error_type": "TimeoutError"})
     assert row.rewards == {"reward": 1.0}
+
+
+@pytest.mark.parametrize(
+    "kind", ["UntrustedResultError", "RewardFileNotFoundError", "VerifierTimeoutError"]
+)
+async def test_an_agent_cannot_earn_a_retry_by_spoiling_its_result(tmp_path, kind):
+    """The agent ran, and something it left behind may be why there is no
+    score: a rewritten reply, a deleted reward file. Running that again would
+    give a bad run another chance, and drop the row that shows it."""
+    tags = {"error": "no usable result", "error_type": kind}
+    row = await _run_after(tmp_path, tags)
+    assert row.rewards == {}
+    assert row.tags == tags
+
+
+async def _run_after(tmp_path, tags) -> Row:
+    """The episode, asked for again with *tags* stored from its first run."""
+    lab = Lab(tmp_path / "lab", executor=Flaky(), retry_errors=True)
+    lab.store.put(Row(key="ep", kind="episode", task="t/a", tags=tags, rewards={}))
+    lab.executor.calls.append("t/a")  # that was the first attempt
+    return await lab.run("t/a", {"name": "nop"}, key="ep")
