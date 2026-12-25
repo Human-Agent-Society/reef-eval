@@ -82,25 +82,24 @@ user can read, for the same reason.
 
 The verifier that asks for the final grade runs in the agent's container,
 and a process the agent left running there can rewrite whatever the
-verifier writes down. So the judge **signs** its final result: reef-eval
-makes a key on the host and the task's `docker-compose.yaml` passes it to
-the judge alone (`JUDGE_SIGNING_KEY: "${REEF_EVAL_JUDGE_KEY:-}"`). The
-verifier saves the judge's reply as it came, and reef-eval records the
-reward only after checking the signature, that the result was issued
-during this episode, and that it names this task's judge (the digest of
-`score.py`). A reward that fails the check is not recorded; the
-row carries `error_type = UntrustedResultError` instead. Keep that line in
-your compose file. `scripts/e2e_cheat.py` runs agents that try the forgery
-against real containers.
+verifier writes down. So the judge **signs** its final result. For each
+episode reef-eval makes a new key and gives it to that episode's `judge`
+service alone, in a Compose file merged over the task's own. The verifier
+saves the judge's reply as it came, and reef-eval records the reward only
+if the signature checks out under that key, so an edited result fails and
+so does a genuine one from another episode. A reward that fails is not
+recorded; the row carries `error_type = UntrustedResultError` instead. A
+task made from the template needs nothing for this beyond keeping the
+service's name, `judge`. `scripts/e2e_cheat.py` runs agents that try the
+forgery against real containers.
 
 Three limits. Only judge-backed tasks can be signed: a stock Harbor task
 whose tests inspect the agent's container (terminal-bench, cl-bench) has
 no judge, and its reward is still read from that container. Signing
-applies to the local Docker backend, where Compose
-reads the key from reef-eval's own environment; on other backends the
-reward is taken as Harbor reports it. And the agent can still reach the
-verifier port and finalize its own session early, which ends its run and
-shows it the final grade once.
+applies to Harbor's local Docker backend; on others the reward is taken as
+Harbor reports it. And the agent can still reach the verifier port and
+finalize its own session early, which ends its run and shows it the final
+grade once.
 
 ## The submission budget
 

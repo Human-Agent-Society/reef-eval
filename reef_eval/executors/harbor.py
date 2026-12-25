@@ -7,7 +7,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import time
 from pathlib import Path
 from typing import Any
 
@@ -83,25 +82,22 @@ class HarborExecutor:
         if state_dir:
             Path(state_dir).mkdir(parents=True, exist_ok=True)
             agent, overrides = apply_state_mount(agent, overrides, str(state_dir))
-        config = TrialConfig.model_validate(
-            {
-                "task": TaskConfig.model_validate(task_field).model_dump(),
-                "trials_dir": self.trials_dir,
-                "agent": agent,
-                **overrides,
-            }
-        )
-
-        # A task whose judge signs its result gets the key now, before
-        # Compose reads the environment to start that judge.
         signed = _signs_results(Path(spec.task), overrides)
-        key = signing.judge_key() if signed else ""
-        judge = signing.judge_id(Path(spec.task)) if signed else None
-
-        started = time.time()
-        trial = await Trial.create(config)
-        result = await trial.run()
-        ended = time.time()
+        key = signing.new_key()
+        with signing.judge_overlay(key) as overlay:
+            if signed:
+                overrides = _add_compose_file(overrides, overlay)
+            trial = await Trial.create(
+                TrialConfig.model_validate(
+                    {
+                        "task": TaskConfig.model_validate(task_field).model_dump(),
+                        "trials_dir": self.trials_dir,
+                        "agent": agent,
+                        **overrides,
+                    }
+                )
+            )
+            result = await trial.run()
 
         rewards = result.verifier_result.rewards if result.verifier_result else {}
         failure = result.exception_info
@@ -117,8 +113,6 @@ class HarborExecutor:
             rewards, trace, error, error_type = _trusted_outcome(
                 trial.paths.trial_dir / "verifier",
                 key,
-                (started, ended),
-                judge=judge,
                 claimed=dict(rewards),
                 error=error,
                 error_type=error_type,
@@ -142,21 +136,32 @@ the judge's."""
 def _signs_results(task_dir: Path, overrides: dict[str, Any]) -> bool:
     """Whether this episode's result will come back signed.
 
-    The task has to pass its judge the key, and the key has to get there:
-    Compose fills it in from this process's environment, which is how the
-    local Docker backend runs. Other backends start the judge elsewhere, so
-    their results are taken as Harbor reports them.
+    The judge has to know how to sign, and the key has to reach it, which is
+    certain only where Compose runs on this machine: Harbor's own Docker
+    backend. Results from any other are taken as Harbor reports them.
     """
-    backend = (overrides.get("environment") or {}).get("type") or "docker"
-    return backend == "docker" and signing.is_signed_task(task_dir)
+    environment = overrides.get("environment") or {}
+    local_docker = (
+        environment.get("type") or "docker"
+    ) == "docker" and not environment.get("import_path")
+    return local_docker and signing.is_signed_task(task_dir)
+
+
+def _add_compose_file(overrides: dict[str, Any], path: Path) -> dict[str, Any]:
+    """*overrides* with one more Compose file for Harbor to merge over the
+    task's own."""
+    environment = dict(overrides.get("environment") or {})
+    environment["extra_docker_compose"] = [
+        *(environment.get("extra_docker_compose") or []),
+        path,
+    ]
+    return {**overrides, "environment": environment}
 
 
 def _trusted_outcome(
     verifier_dir: Path,
     key: str,
-    window: tuple[float, float],
     *,
-    judge: str | None = None,
     claimed: dict[str, Any],
     error: str | None,
     error_type: str | None,
@@ -168,21 +173,21 @@ def _trusted_outcome(
     signed result replaces it, and without one there is no reward at all.
     """
     try:
-        final = signing.read_final(verifier_dir, key, *window, judge=judge)
+        final = signing.read_final(verifier_dir, key)
     except signing.UntrustedResult as untrusted:
-        if error is not None and not claimed:
-            # The trial failed before anything was graded. That is its own
-            # error, and the missing signature is only a symptom of it.
+        if not claimed:
+            # Nothing was graded: the trial failed first, which is its own
+            # error, or the verifier was turned off, which is none at all.
             return {}, (), error, error_type
         logger.warning(
             "refusing the reward in %s: %s (the container reported %s)",
             verifier_dir,
             untrusted,
-            claimed or "no reward",
+            claimed,
         )
         refusal = (
             f"the reward could not be verified as the judge's: {untrusted}. "
-            f"The agent's container reported {claimed or 'no reward'}."
+            f"The agent's container reported {claimed}."
         )
         return {}, (), refusal, UNTRUSTED
     trace = tuple(

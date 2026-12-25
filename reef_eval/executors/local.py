@@ -79,7 +79,7 @@ class LocalExecutor:
 
         workdir = Path(tempfile.mkdtemp(prefix=f"{task_dir.name}-", dir=self.root))
         env = {
-            **_environment(),
+            **os.environ,
             "BUDGET_SEC": str(budget),
             **state_env,  # a stream's carried state, if any
             # Budget signals (REEF_EVAL_MAX_TOKENS, ...) the command may pace on.
@@ -140,17 +140,6 @@ def _run_local(
         error=error,
         usage={"n_submissions": float(len(submissions))},
     )
-
-
-def _environment() -> dict[str, str]:
-    """This process's environment, for a process started on its behalf.
-
-    Without the judge signing key. A Harbor episode in the same process puts
-    that key in the environment for Compose to read, and a local agent
-    command that inherited it could sign any result it liked for the
-    container episodes that follow.
-    """
-    return {k: v for k, v in os.environ.items() if k != signing.KEY_VARIABLE}
 
 
 def _run_command(
@@ -233,7 +222,12 @@ def _kill_group(proc: subprocess.Popen) -> None:
 
 
 def _start_judge(
-    judge_dir: Path, data_dir: Path, log: Path, attempts: int = 3
+    judge_dir: Path,
+    data_dir: Path,
+    log: Path,
+    attempts: int = 3,
+    *,
+    signing_key: str = "",
 ) -> tuple[subprocess.Popen, str, str]:
     """Start the judge and wait for both its ports, retrying a lost race.
 
@@ -249,11 +243,14 @@ def _start_judge(
             judge = subprocess.Popen(
                 [sys.executable, str(judge_dir / "judge_server.py")],
                 env={
-                    **_environment(),
+                    **os.environ,
                     "PORT": str(port),
                     "VERIFIER_PORT": str(verifier_port),
                     "JUDGE_DIR": str(judge_dir),
                     "DATA_DIR": str(data_dir),
+                    # Unsigned unless asked (the tests do): this process asks
+                    # the judge itself, so there is nothing to prove.
+                    signing.KEY_VARIABLE: signing_key,
                 },
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,

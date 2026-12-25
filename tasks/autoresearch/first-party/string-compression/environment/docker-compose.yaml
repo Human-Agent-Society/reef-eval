@@ -21,11 +21,6 @@ services:
     environment:
       PORT: "8082"
       VERIFIER_PORT: "8083"
-      # The key the judge signs its final result with. reef-eval sets it on
-      # the host for each run; it reaches this container and no other, so
-      # the agent cannot forge a result. Empty (a plain `harbor` run)
-      # means unsigned.
-      JUDGE_SIGNING_KEY: "${REEF_EVAL_JUDGE_KEY:-}"
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8082/health', timeout=2)"]
       interval: 5s

@@ -139,12 +139,12 @@ def test_a_submission_log_that_is_not_text_still_yields_its_good_lines(tmp_path)
 @needs_fifo
 def test_a_pipe_for_the_judges_result_does_not_hang_the_run(tmp_path):
     os.mkfifo(tmp_path / "judge_final.json")
-    result = in_child("signing.read_final(a[0], 'k', 0.0, 1.0)", tmp_path)
+    result = in_child("signing.read_final(a[0], 'k')", tmp_path)
     assert result == "UntrustedResult"
 
 
 @needs_dev_zero
 def test_an_endless_judges_result_does_not_hang_the_run(tmp_path):
     (tmp_path / "judge_final.json").symlink_to("/dev/zero")
-    result = in_child("signing.read_final(a[0], 'k', 0.0, 1.0)", tmp_path)
+    result = in_child("signing.read_final(a[0], 'k')", tmp_path)
     assert result == "UntrustedResult"
