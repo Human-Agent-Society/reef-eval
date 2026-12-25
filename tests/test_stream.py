@@ -1,5 +1,6 @@
 """Streams: state carried across episodes, deterministic resets, honest resume."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -190,3 +191,150 @@ def test_apply_state_mount_preserves_existing_config():
     assert env_cfg["mounts"] == [
         {"type": "bind", "source": "/host/state", "target": STATE_TARGET}
     ]
+
+
+async def test_state_copies_run_off_the_event_loop(tmp_path, monkeypatch):
+    """Two streams share one event loop. While one copies its state directory
+    the other's episodes must keep moving, so every copy, the restores before
+    a task and the snapshot after it, runs on a thread."""
+    import threading
+
+    from reef_eval import stream as stream_module
+
+    real_copy = stream_module._copy_dir
+    loop_thread = threading.get_ident()
+    copies: list[tuple[str, bool]] = []
+
+    def recording_copy(src, dst, **options):
+        copies.append((dst.parent.name, threading.get_ident() == loop_thread))
+        real_copy(src, dst, **options)
+
+    monkeypatch.setattr(stream_module, "_copy_dir", recording_copy)
+
+    lab = Lab(tmp_path / "lab", executor=learning_executor())
+    await Stream("s", ["t/a", "t/b"]).run(lab, AGENT)
+
+    on_loop = [where for where, on_loop_thread in copies if on_loop_thread]
+    assert on_loop == [], f"copied on the event loop: {on_loop}"
+    # Both kinds happened: restores into the live directory (its parent is
+    # the stream's root) and snapshots (their parent is snapshots/).
+    assert {where for where, _ in copies} == {"snapshots", "s-" + _variant(lab)}
+
+
+def _variant(lab) -> str:
+    return Stream("s", ["t/a", "t/b"]).state_root(lab, AGENT).name.removeprefix("s-")
+
+
+async def test_a_cancelled_run_leaves_no_copy_still_writing(tmp_path, monkeypatch):
+    """Cancel a stream in the middle of a snapshot, then resume it at once.
+    The old copy must be over before the cancellation returns, or the two
+    runs would write the same directories."""
+    import asyncio
+    import threading
+    import time
+
+    from reef_eval import stream as stream_module
+
+    real_copy = stream_module._copy_dir
+    in_copy = threading.Event()
+    running = 0
+    overlapped = False
+    guard = threading.Lock()
+
+    def slow_copy(src, dst, **options):
+        nonlocal running, overlapped
+        with guard:
+            running += 1
+            overlapped = overlapped or running > 1
+        try:
+            if dst.parent.name == "snapshots" and not in_copy.is_set():
+                in_copy.set()
+                time.sleep(0.4)  # the copy the cancellation lands in
+            real_copy(src, dst, **options)
+        finally:
+            with guard:
+                running -= 1
+
+    monkeypatch.setattr(stream_module, "_copy_dir", slow_copy)
+    lab = Lab(tmp_path / "lab", executor=learning_executor())
+    stream = Stream("s", ["t/a", "t/b", "t/c"])
+
+    first = asyncio.create_task(stream.run(lab, AGENT))
+    assert await asyncio.to_thread(in_copy.wait, 10)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert running == 0, "the cancelled run's copy was still going"
+
+    rows = await stream.run(lab, AGENT)
+
+    assert not overlapped
+    assert [r.rewards["reward"] for r in rows] == [1.0, 2.0, 3.0]
+
+
+def leaving(entry):
+    """A fake agent that calls ``entry(state_dir)`` in its first task and
+    reports what the second one was given."""
+    seen: list[Path] = []
+
+    def score(spec):
+        state = Path(spec.overrides["state_dir"])
+        if spec.task == "tasks/a":
+            (state / "notes.txt").write_text("kept")
+            entry(state)
+        else:
+            seen.extend(sorted(state.iterdir()))
+            assert (state / "notes.txt").read_text() == "kept"
+        return {"reward": 1.0}
+
+    return FakeExecutor(score=score), seen
+
+
+async def test_a_link_the_agent_left_does_not_fetch_a_host_file(tmp_path):
+    """The copy runs on the host. Following the link put the file it names,
+    any this user can read, in the next task's container."""
+    secret = tmp_path / "secret"
+    secret.write_text("host only")
+    executor, seen = leaving(lambda state: (state / "loot").symlink_to(secret))
+    lab = Lab(tmp_path / "lab", executor=executor)
+
+    await Stream("s1", ["tasks/a", "tasks/b"]).run(lab, AGENT)
+
+    assert [p.name for p in seen] == ["loot", "notes.txt"]
+    for copy in (tmp_path / "lab" / "streams").rglob("loot"):
+        assert copy.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        # Points at a path that exists only in the container.
+        lambda state: (state / "odd").symlink_to(f"{STATE_TARGET}/notes.txt"),
+        lambda state: (state / "odd").symlink_to(state),
+        lambda state: os.mkfifo(state / "odd"),
+    ],
+    ids=["dangling link", "link to itself", "pipe"],
+)
+async def test_state_that_cannot_be_read_does_not_end_the_stream(tmp_path, entry):
+    executor, seen = leaving(entry)
+    lab = Lab(tmp_path / "lab", executor=executor)
+    rows = await Stream("s1", ["tasks/a", "tasks/b"]).run(lab, AGENT)
+    assert len(rows) == 2
+    assert "notes.txt" in [p.name for p in seen]
+
+
+async def test_a_link_in_the_seed_brings_its_files(tmp_path):
+    """The seed is the user's: the container cannot follow a link to a file
+    on this machine, so the seed takes the file itself."""
+    memory = tmp_path / "memory.txt"
+    memory.write_text("pretrained\n")
+    lab = Lab(tmp_path / "lab", executor=learning_executor())
+    stream = Stream("s1", ["tasks/a"])
+    live = stream.state_root(lab, AGENT) / "state"
+    live.mkdir(parents=True)
+    (live / "memory.txt").symlink_to(memory)
+
+    rows = await stream.run(lab, AGENT)
+
+    assert rows[0].rewards["reward"] == 2.0
+    assert memory.read_text() == "pretrained\n"  # and the original is not written to
