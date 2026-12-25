@@ -5,9 +5,10 @@ on:
     branches: [main]
   pull_request:
 
-# A newer push to the same branch makes the older run's answer moot.
+# A newer push to a pull request makes the older run's answer moot. Pushes to
+# main each keep their own run: which commit broke it is the question there.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
