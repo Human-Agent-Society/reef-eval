@@ -22,14 +22,17 @@ The judge and verifier never see it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.request
@@ -280,54 +283,172 @@ class LocalExecutor:
             state_env["REEF_EVAL_STATE_DIR"] = str(state_dir)
 
         workdir = Path(tempfile.mkdtemp(prefix=f"{task_dir.name}-", dir=self.root))
-        data_dir = workdir / "judge_data"
-        judge_log = workdir / "judge.log"
-        judge, judge_url, verifier_url = await asyncio.to_thread(
-            _start_judge, judge_dir, data_dir, judge_log
+        env = {
+            **os.environ,
+            "BUDGET_SEC": str(budget),
+            **state_env,  # a stream's carried state, if any
+            # Budget signals (REEF_EVAL_MAX_TOKENS, ...) the command may pace on.
+            **spec.agent.get("env", {}),
+        }
+        # Cancelling this coroutine (Ctrl-C) does not stop its thread, so the
+        # thread is told, and waited for: it still has a command and a judge
+        # to stop, and a retry must not start beside them.
+        stop = threading.Event()
+        episode = asyncio.ensure_future(
+            asyncio.to_thread(
+                _run_local, judge_dir, workdir, command, env, float(budget), stop
+            )
         )
         try:
-            error = None
-            try:
-                proc = await asyncio.to_thread(
-                    subprocess.run,
-                    command,
-                    shell=True,
-                    env={
-                        **os.environ,
-                        "JUDGE_URL": judge_url,
-                        "BUDGET_SEC": str(budget),
-                        **state_env,  # a stream's carried state, if any
-                        # Budget signals (REEF_EVAL_MAX_TOKENS, ...) the command may pace on.
-                        **spec.agent.get("env", {}),
-                    },
-                    timeout=float(budget),
-                    capture_output=True,
-                    text=True,
-                )
-                if proc.returncode != 0:
-                    error = (
-                        f"agent command exited {proc.returncode}: {proc.stderr[-500:]}"
-                    )
-            except subprocess.TimeoutExpired:
-                pass  # budget spent: a normal ending
-
-            token = (data_dir / ".verifier_token").read_text()
-            final = await asyncio.to_thread(_get_json, f"{verifier_url}/final", token)
+            return await asyncio.shield(episode)
+        except asyncio.CancelledError:
+            stop.set()
+            await asyncio.wait([episode])
+            if not episode.cancelled():
+                episode.exception()  # retrieved, so asyncio does not log it
+            raise
         finally:
-            judge.kill()
-            judge.wait()
+            stop.set()
 
-        submissions = final.get("submissions", [])
-        with (workdir / "submissions.jsonl").open("w") as f:
-            for entry in submissions:
-                f.write(json.dumps({"t": entry["t"], "score": entry["score"]}) + "\n")
-        return EpisodeResult(
-            rewards={"reward": float(final["reward"])},
-            uri=f"local://{workdir}",
-            trace=tuple(TracePoint(t=e["t"], score=e["score"]) for e in submissions),
-            error=error,
-            usage={"n_submissions": float(len(submissions))},
+
+def _run_local(
+    judge_dir: Path,
+    workdir: Path,
+    command: str,
+    env: dict[str, str],
+    budget_sec: float,
+    stop: threading.Event,
+) -> EpisodeResult:
+    """One local episode, start to finish: judge up, command run, final grade.
+
+    The judge and the command are gone when it returns, however it returns.
+    What is not covered is a program that ``score.py`` itself started and was
+    still waiting for when the run was cancelled: only the judge knew of it,
+    so it has to end by itself.
+    """
+    data_dir = workdir / "judge_data"
+    judge, judge_url, verifier_url = _start_judge(
+        judge_dir, data_dir, workdir / "judge.log"
+    )
+
+    def kill_judge_on_stop() -> None:
+        stop.wait()
+        judge.kill()
+
+    # What ends a wait for the final grade, which can last as long as the
+    # submission the judge is still scoring. *stop* is always set in the end,
+    # and killing a judge that is gone already does nothing.
+    threading.Thread(target=kill_judge_on_stop, daemon=True).start()
+    try:
+        cancelled = EpisodeResult(rewards={}, error="cancelled")
+        if stop.is_set():  # while the judge was starting
+            return cancelled
+        returncode, stderr = _run_command(
+            command, {**env, "JUDGE_URL": judge_url}, budget_sec, stop
         )
+        if stop.is_set():
+            return cancelled
+        error = None
+        # None is the budget spent: a normal ending.
+        if returncode not in (None, 0):
+            error = f"agent command exited {returncode}: {stderr[-500:]}"
+
+        token = (data_dir / ".verifier_token").read_text()
+        final = _get_json(f"{verifier_url}/final", token)
+    finally:
+        judge.kill()
+        judge.wait()
+
+    submissions = final.get("submissions", [])
+    with (workdir / "submissions.jsonl").open("w") as f:
+        for entry in submissions:
+            f.write(json.dumps({"t": entry["t"], "score": entry["score"]}) + "\n")
+    return EpisodeResult(
+        rewards={"reward": float(final["reward"])},
+        uri=f"local://{workdir}",
+        trace=tuple(TracePoint(t=e["t"], score=e["score"]) for e in submissions),
+        error=error,
+        usage={"n_submissions": float(len(submissions))},
+    )
+
+
+def _run_command(
+    command: str, env: dict[str, str], timeout_sec: float, stop: threading.Event
+) -> tuple[int | None, str]:
+    """Run the agent's shell command; returns ``(exit code, stderr tail)``.
+
+    The exit code is ``None`` when the budget ran out or *stop* was set. The
+    command gets its own process group, and the whole group is killed the
+    moment the shell exits, the budget ends or *stop* is set: killing only
+    the shell would leave everything it started (a subshell, a pipeline, a
+    backgrounded worker) running past the deadline. A group of its own also
+    means the terminal's Ctrl-C does not reach it, so *stop* has to.
+
+    Output goes to files, not pipes. Waiting on a pipe means waiting for
+    every process that inherited it, so a backgrounded worker would keep the
+    run open after the shell had exited, and one that left the group could
+    keep it open for good.
+
+    What this cannot stop is a process that leaves the group on purpose
+    (``setsid``): it is no longer findable from here, and it outlives the
+    episode. Local runs are for development, where the command is yours;
+    containers are what bound an agent that is not.
+    """
+    with tempfile.TemporaryFile() as stderr:
+        proc = subprocess.Popen(
+            command,
+            shell=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+            start_new_session=True,
+        )
+        try:
+            exited = _wait_unreaped(proc, timeout_sec, stop)
+        finally:
+            _kill_group(proc)
+            proc.wait()  # the shell is dead or dying: reap it
+        stderr.seek(0, os.SEEK_END)
+        stderr.seek(max(0, stderr.tell() - 4096))
+        # Whatever the command wrote, in whatever encoding: this is a
+        # diagnostic, and failing to decode it must not cost the grade.
+        tail = stderr.read().decode(errors="replace")
+    return (proc.returncode if exited else None), tail
+
+
+def _wait_unreaped(
+    proc: subprocess.Popen, timeout_sec: float, stop: threading.Event
+) -> bool:
+    """Wait until *proc* exits, the timeout passes or *stop* is set; True if
+    it exited."""
+    deadline = time.monotonic() + timeout_sec
+    while not _has_exited(proc):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stop.wait(min(0.02, remaining)):
+            return False
+    return True
+
+
+def _has_exited(proc: subprocess.Popen) -> bool:
+    """Whether *proc* has exited, where the platform allows without reaping it.
+
+    Unreaped, its pid (which is also its group's id) still belongs to it when
+    :func:`_kill_group` signals the group. Reaped first, the pid could be
+    handed to an unrelated process in between.
+    """
+    if not hasattr(os, "waitid"):  # pragma: no cover - e.g. macOS before 3.13
+        return proc.poll() is not None
+    options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    return os.waitid(os.P_PID, proc.pid, options) is not None
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill *proc* and every process still in its group."""
+    if hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:  # pragma: no cover - Windows has no process groups to signal
+        proc.kill()
 
 
 def _start_judge(
