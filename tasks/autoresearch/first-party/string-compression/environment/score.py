@@ -133,8 +133,18 @@ def _install_filter(audit_arch, blocked, x86):
     if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(program), 0, 0):
         raise OSError(ctypes.get_errno(), "PR_SET_SECCOMP")
 
-program, max_output = sys.argv[1], int(sys.argv[2])
-audit_arch, blocked, x86 = sys.argv[3], sys.argv[4], sys.argv[5]
+def _die_with(judge):
+    # Killed in the middle of scoring (a cancelled local run), the judge can
+    # no longer stop this program, so the kernel is asked to.
+    import ctypes, os, signal
+
+    PR_SET_PDEATHSIG = 1
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+    if os.getppid() != judge:  # it died before the request was in place
+        sys.exit(97)
+
+program, max_output, judge = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+audit_arch, blocked, x86 = sys.argv[4], sys.argv[5], sys.argv[6]
 try:
     import resource
     resource.setrlimit(resource.RLIMIT_FSIZE, (max_output, max_output))
@@ -142,13 +152,14 @@ except (ImportError, ValueError, OSError):
     pass  # no such limit on this system
 if audit_arch:
     try:
+        _die_with(judge)
         _install_filter(
             int(audit_arch), [int(n) for n in blocked.split(",")], x86 == "1"
         )
     except Exception as error:
         sys.stderr.write(f"sandbox unavailable: {error!r}\\n")
         sys.exit(97)
-del _install_filter, audit_arch, blocked, x86, max_output
+del _install_filter, _die_with, audit_arch, blocked, x86, max_output, judge
 
 import runpy
 sys.argv = [program]
@@ -293,7 +304,7 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
     # grader is not root) would hold the judge in that wait for good.
     with (
         tempfile.TemporaryFile("w+", errors="replace") as stdout,
-        tempfile.TemporaryFile("w+", errors="replace") as stderr,
+        tempfile.TemporaryFile() as stderr,
     ):
         proc = subprocess.Popen(
             [
@@ -302,6 +313,7 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
                 _RUNNER,
                 str(program),
                 str(MAX_OUTPUT_BYTES),
+                str(os.getpid()),
                 *filter_arguments,
             ],
             stdout=stdout,
@@ -321,10 +333,14 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
             if as_user:
                 _clear_sandbox()
         stdout.seek(0)
-        stderr.seek(0)
-        # One character past the corpus is enough to know it is not the corpus.
+        stderr.seek(max(0, stderr.seek(0, os.SEEK_END) - 2000))
         return subprocess.CompletedProcess(
-            proc.args, proc.returncode, stdout.read(len(CORPUS) + 1), stderr.read()
+            proc.args,
+            proc.returncode,
+            # One character past the corpus is enough to know it is not the corpus.
+            stdout.read(len(CORPUS) + 1),
+            # The end of it: a traceback says what went wrong on its last line.
+            stderr.read().decode(errors="replace"),
         )
 
 
@@ -365,7 +381,6 @@ def grade(artifact: Path | None) -> dict:
         except RuntimeError as e:
             return {"reward": 0.0, "reason": f"cannot grade here: {e}"}
     if run.returncode != 0:
-        # The end of it: a traceback says what went wrong on its last line.
         return {
             "reward": 0.0,
             "reason": f"decompressor failed: {run.stderr[-300:].strip()}",
