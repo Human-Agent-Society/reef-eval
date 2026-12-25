@@ -424,6 +424,28 @@ def test_a_tree_too_deep_to_walk_by_path_is_deleted(compression_judge, scratch):
 
 
 @needs_root
+def test_a_scratch_directory_that_is_a_link_is_cleared_too(
+    compression_judge, monkeypatch
+):
+    """Some images link /var/tmp or /dev/shm somewhere else."""
+    judge, root = compression_judge
+    real = root / "real-scratch"
+    real.mkdir()
+    real.chmod(0o1777)
+    (root / "scratch").symlink_to(real)
+    monkeypatch.setitem(
+        judge.score.__globals__, "SHARED_SCRATCH", (str(root / "scratch"),)
+    )
+    monkeypatch.setattr(tempfile, "tempdir", str(root / "judge"))
+    stash = root / "scratch" / "stash"
+    parked = _submit(
+        judge, f"open({str(stash)!r}, 'w').write(PAYLOAD)\n" + ECHO, CORPUS
+    )
+    assert 0.9 < parked["score"] < 1.0, parked
+    assert not stash.exists()
+
+
+@needs_root
 @pytest.mark.parametrize("step", ["kill", "delete"])
 def test_a_cleanup_that_fails_scores_nothing(compression_judge, monkeypatch, step):
     """A submission must not run next to what the last one may have left."""
