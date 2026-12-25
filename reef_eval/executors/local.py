@@ -85,7 +85,7 @@ class LocalExecutor:
             **spec.agent.get("env", {}),
         }
         # Cancelling this coroutine (Ctrl-C) does not stop its thread, so the
-        # thread is told: it still has a command and a judge to kill.
+        # thread is told: it still has a command and a judge to stop.
         stop = threading.Event()
         try:
             return await asyncio.to_thread(
@@ -111,12 +111,24 @@ def _run_local(
     judge, judge_url, verifier_url = _start_judge(
         judge_dir, data_dir, workdir / "judge.log"
     )
+
+    def kill_judge_on_stop() -> None:
+        stop.wait()
+        judge.kill()
+
+    # What ends a wait for the final grade, which can last as long as the
+    # submission the judge is still scoring. *stop* is always set in the end,
+    # and killing a judge that is gone already does nothing.
+    threading.Thread(target=kill_judge_on_stop, daemon=True).start()
     try:
+        cancelled = EpisodeResult(rewards={}, error="cancelled")
+        if stop.is_set():  # while the judge was starting
+            return cancelled
         returncode, stderr = _run_command(
             command, {**env, "JUDGE_URL": judge_url}, budget_sec, stop
         )
         if stop.is_set():
-            return EpisodeResult(rewards={}, error="cancelled")
+            return cancelled
         error = None
         # None is the budget spent: a normal ending.
         if returncode not in (None, 0):

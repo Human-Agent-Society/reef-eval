@@ -1,6 +1,7 @@
 """LocalExecutor: the task's real judge as a local process, no containers."""
 
 import asyncio
+import shutil
 import sys
 import threading
 import time
@@ -184,6 +185,25 @@ async def test_output_that_is_not_utf8_does_not_cost_the_grade(tmp_path):
     assert "exited 2" in failed.tags["error"]
 
 
+def _run_and_cancel(executor, spec, ready):
+    """Start the episode, cancel it once ``ready()``, and return how long the
+    whole thing took, with the executor's thread joined."""
+
+    async def run():
+        task = asyncio.create_task(executor.execute(spec))
+        async with asyncio.timeout(20):
+            while not ready():
+                assert not task.done(), task.exception() or task.result()
+                await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return time.monotonic()
+
+    cancelled = asyncio.run(run())
+    return time.monotonic() - cancelled
+
+
 def test_cancelling_stops_the_command_and_the_judge(tmp_path):
     """Ctrl-C cancels the run. The command is in a process group of its own,
     where the terminal's signal does not reach it, so without being told the
@@ -198,22 +218,44 @@ def test_cancelling_stops_the_command_and_the_judge(tmp_path):
         },
     )
 
-    async def run_and_cancel():
-        task = asyncio.create_task(LocalExecutor(root=tmp_path).execute(spec))
-        while not started.exists():
-            await asyncio.sleep(0.02)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    began = time.monotonic()
-    asyncio.run(run_and_cancel())  # returns once the executor's thread has
-    assert time.monotonic() - began < 15
+    assert _run_and_cancel(LocalExecutor(root=tmp_path), spec, started.exists) < 5
     with pytest.raises(urllib.error.URLError):
         urllib.request.urlopen(started.read_text().strip() + "/health", timeout=5)
 
 
-def test_cancelling_while_the_judge_starts_leaves_no_judge(tmp_path, monkeypatch):
+def test_cancelling_while_the_final_grade_is_computed(tmp_path):
+    """The final grade waits for a submission still being scored, for up to a
+    minute here, and that wait must not outlive the caller either."""
+    task_dir = tmp_path / "task"
+    shutil.copytree(TEMPLATE, task_dir)
+    (task_dir / "environment" / "score.py").write_text(
+        "import pathlib, time\n"
+        "def grade(path):\n"
+        f"    pathlib.Path({str(tmp_path / 'scoring')!r}).touch()\n"
+        "    time.sleep(30)\n"
+        "    return {'reward': 1.0}\n"
+    )
+    submit = (
+        "import os, urllib.request; urllib.request.urlopen("
+        "os.environ['JUDGE_URL'] + '/submit', data=b'{}')"
+    )
+    spec = EpisodeSpec(
+        str(task_dir),
+        {
+            "command": f'{sys.executable} -c "{submit}"',
+            "override_timeout_sec": 3,  # ends while the submission is scored
+        },
+    )
+    ends = time.monotonic() + 6
+
+    def finalizing():
+        return (tmp_path / "scoring").exists() and time.monotonic() > ends
+
+    assert _run_and_cancel(LocalExecutor(root=tmp_path), spec, finalizing) < 5
+
+
+def test_cancelling_while_the_judge_starts(tmp_path, monkeypatch):
+    """No judge is left behind, and the command never runs."""
     starting = threading.Event()
     judges = []
 
@@ -224,19 +266,16 @@ def test_cancelling_while_the_judge_starts_leaves_no_judge(tmp_path, monkeypatch
         return judges[0], "http://127.0.0.1:9", "http://127.0.0.1:9"
 
     monkeypatch.setattr("reef_eval.executors.local._start_judge", slow_start)
-
-    async def run_and_cancel():
-        spec = EpisodeSpec(TEMPLATE, {"command": "sleep 30"})
-        task = asyncio.create_task(LocalExecutor(root=tmp_path).execute(spec))
-        while not starting.is_set():
-            await asyncio.sleep(0.01)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(run_and_cancel())
+    ran = []
+    monkeypatch.setattr(
+        "reef_eval.executors.local._run_command",
+        lambda *args: ran.append(args) or (0, ""),
+    )
+    spec = EpisodeSpec(TEMPLATE, {"command": "sleep 30"})
     try:
+        _run_and_cancel(LocalExecutor(root=tmp_path), spec, starting.is_set)
         assert [judge.poll() is not None for judge in judges] == [True]
+        assert ran == []
     finally:
         for judge in judges:
             judge.kill()
