@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
+import stat
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -183,7 +185,9 @@ class Stream:
         if prev_snap is None:
             if not init.is_dir():
                 live.mkdir(parents=True, exist_ok=True)
-                _copy_dir(live, init)
+                # The seed is the user's own: a link in it stands for the
+                # files it points to, which the container could not reach.
+                _copy_dir(live, init, follow_links=True)
             prev_snap = init
         elif not prev_snap.is_dir():
             # The previous task has a row but no snapshot: the run crashed
@@ -230,14 +234,31 @@ async def _finish_in_thread(
     work.result()
 
 
-def _copy_dir(src: Path, dst: Path) -> None:
+def _copy_dir(src: Path, dst: Path, *, follow_links: bool = False) -> None:
     """Copy a directory via a sibling temp dir and a rename, so a crash
-    never leaves a half-written copy at *dst*."""
+    never leaves a half-written copy at *dst*.
+
+    The agent wrote what is in there, so links are copied as links: one that
+    points at a file on this machine must not carry that file into the next
+    task's container.
+    """
     tmp = dst.with_name(dst.name + ".tmp")
     if tmp.exists():
         shutil.rmtree(tmp)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src, tmp)
+    shutil.copytree(src, tmp, symlinks=not follow_links, ignore=_without_content)
     if dst.exists():
         shutil.rmtree(dst)
     tmp.rename(dst)
+
+
+def _without_content(directory: str, names: list[str]) -> list[str]:
+    """The entries of *directory* a copy must skip: pipes, sockets and
+    devices. They hold nothing to carry over, and copying one either fails,
+    which would end the stream, or (``/dev/zero``) never finishes."""
+    kinds = {name: os.lstat(os.path.join(directory, name)).st_mode for name in names}
+    return [
+        name
+        for name, mode in kinds.items()
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode))
+    ]
