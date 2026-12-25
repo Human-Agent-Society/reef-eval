@@ -195,7 +195,8 @@ To run something again instead of resuming it:
 | another attempt beside the first | vary a tag: `--tag attempt=2`, or `tags={"attempt": 2}` |
 | an empty table | a new lab directory: `--lab runs/exp2` |
 | the same tasks from empty memory | a new stream name: `--name wk2` |
-| one episode again, in place | `lab.store.delete_prefix(key)` (the key is the `key` column of `lab.df()`), which drops the episode row and its trace rows |
+| the episodes that failed before anything was scored | `reef-eval run ... --retry-errors`, or `Lab(..., retry_errors=True)`: rows with an error and no reward run again, everything else is skipped as usual, including a failure that came after the agent had started (its row says `agent_started`), since the agent may have caused it |
+| one episode again, in place | `lab.store.delete_episode(key)` (the key is the `key` column of `lab.df()`), which drops that episode's row and its trace rows, and no other episode's |
 
 Resume is episode-granular: a half-finished episode starts over, because
 a run stitched from checkpoints is not comparable to a clean budget.
