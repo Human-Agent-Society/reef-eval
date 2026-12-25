@@ -47,6 +47,14 @@ class Executor(Protocol):
     async def execute(self, spec: EpisodeSpec) -> EpisodeResult: ...
 
 
+class SetupError(RuntimeError):
+    """An episode could not start because of how this machine is set up.
+
+    Nothing about the agent or the task was measured, so nothing is stored:
+    fix the setup and the same call runs the episode.
+    """
+
+
 STATE_TARGET = "/reef_eval/state"
 """Where a stream's state directory appears inside the agent's container."""
 
@@ -89,18 +97,17 @@ class HarborExecutor:
 
         missing = _unset_compose_vars(Path(spec.task))
         if missing:
-            return EpisodeResult(
-                rewards={},
-                error=(
-                    f"{spec.task} needs {', '.join(missing)}, which nothing "
-                    "provides. Its docker-compose.yaml builds mount paths from "
-                    "them, and Compose reads an unset variable as an empty "
-                    "string, so the task would run and score 0 with nothing to "
-                    "show for it. Set them in the environment or in an .env "
-                    "beside the compose file; the benchmark's README says "
-                    "which, and for frontier-cs `python fetch.py --problems "
-                    "<id>` does it for you."
-                ),
+            # Raised, not recorded: a row would be skipped on every later run,
+            # including the one made after setting the variables.
+            raise SetupError(
+                f"{spec.task} needs {', '.join(missing)}, which nothing "
+                "provides. Its docker-compose.yaml builds mount paths from "
+                "them, and Compose reads an unset variable as an empty "
+                "string, so the task would run and score 0 with nothing to "
+                "show for it. Set them in the environment or in an .env "
+                "beside the compose file, then run again; the benchmark's "
+                "README says which, and for frontier-cs `python fetch.py "
+                "--problems <id>` does it for you."
             )
 
         task_field = (

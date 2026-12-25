@@ -155,3 +155,23 @@ def test_self_contained_tasks_need_nothing_set():
 
     root = Path(__file__).parent.parent / "tasks"
     assert _unset_compose_vars(root / "_template") == []
+
+
+async def test_an_unset_compose_variable_raises_and_stores_nothing(tmp_path):
+    """The fix is to set the variable and run again, so the refusal must not
+    become a stored row: a row would be skipped by that second run."""
+    from reef_eval import Lab
+    from reef_eval.executors import HarborExecutor, SetupError
+
+    task = tmp_path / "task"
+    (task / "environment").mkdir(parents=True)
+    (task / "environment" / "docker-compose.yaml").write_text(
+        "services:\n  main:\n    volumes:\n      - ${REEF_TEST_UNSET_PATH}/x:/x:ro\n"
+    )
+    lab = Lab(tmp_path / "lab", executor=HarborExecutor(tmp_path / "trials"))
+
+    with mock.patch.dict(os.environ):
+        os.environ.pop("REEF_TEST_UNSET_PATH", None)
+        with pytest.raises(SetupError, match="REEF_TEST_UNSET_PATH"):
+            await lab.run(str(task), {"name": "oracle"})
+    assert lab.df().empty

@@ -24,8 +24,9 @@ import asyncio
 import json
 import logging
 import sys
+from collections.abc import Coroutine
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from reef_eval.targets import find_tasks_root as _find_tasks_root
 from reef_eval.targets import tasks_under as _tasks_under
@@ -207,6 +208,20 @@ def _make_lab(args: argparse.Namespace) -> Lab:
     return Lab(args.lab, executor=executor, concurrency=args.concurrent)
 
 
+def _run_or_exit(episodes: Coroutine[Any, Any, list[Row]]) -> list[Row]:
+    """Run the episodes; a setup problem ends the process with its message.
+
+    Episodes that finished are already stored, so the same command picks up
+    from there once the setup is fixed.
+    """
+    from reef_eval.executors import SetupError
+
+    try:
+        return asyncio.run(episodes)
+    except SetupError as error:
+        raise SystemExit(f"error: {error}") from error
+
+
 # ------------------------------------------------------------------ commands
 
 
@@ -296,7 +311,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"running {len(targets)} task(s) x {args.attempts} attempt(s) "
         f"as agent '{args.agent}' -> {args.lab}"
     )
-    return _report_rows(asyncio.run(_run()), args.lab)
+    return _report_rows(_run_or_exit(_run()), args.lab)
 
 
 def cmd_stream(args: argparse.Namespace) -> int:
@@ -327,7 +342,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
         f"agent '{args.agent}', state carried between episodes -> {args.lab}"
     )
     print(f"state: {stream.state_root(lab, agent, tags=tags, budget=budget)}")
-    rows = asyncio.run(stream.run(lab, agent, tags=tags, budget=budget))
+    rows = _run_or_exit(stream.run(lab, agent, tags=tags, budget=budget))
     return _report_rows(rows, args.lab, position=True)
 
 
