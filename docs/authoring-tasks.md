@@ -96,17 +96,10 @@ task made from the template needs nothing for this beyond keeping the
 service's name, `judge`. `scripts/e2e_cheat.py` runs agents that try the
 forgery against real containers.
 
-The final grade also travels **sealed**. The agent can reach the judge's
-verifier port (the network allows the judge as a host, not port by port),
-so it can call `/final` itself. With a key, the reply's `reward` in the
-clear is only the best session score, which `/status` already shows; the
-real final grade, the one `final.py` computes on hidden tests, is
-encrypted under the key and only reef-eval opens it. An agent that
-finalizes early ends its own session and learns nothing new.
-
-Two limits. Only judge-backed tasks can be signed: a stock Harbor task
-whose tests inspect the agent's container (terminal-bench, cl-bench) has
-no judge, and its reward is still read from that container. And signing
+Two limits. Only this judge signs: a stock Harbor task whose tests inspect
+the agent's container (terminal-bench, cl-bench) has no judge, and a
+benchmark that brings its own (frontier-cs) has one that does not sign, so
+their rewards are still read from the agent's container. And signing
 applies to Harbor's local Docker backend; on others the reward is taken as
 Harbor reports it, and `/final` returns the final grade in the clear.
 
