@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.request
@@ -77,76 +78,81 @@ class LocalExecutor:
             state_env["REEF_EVAL_STATE_DIR"] = str(state_dir)
 
         workdir = Path(tempfile.mkdtemp(prefix=f"{task_dir.name}-", dir=self.root))
-        data_dir = workdir / "judge_data"
-        judge_log = workdir / "judge.log"
-        judge, judge_url, verifier_url = await asyncio.to_thread(
-            _start_judge, judge_dir, data_dir, judge_log
-        )
+        env = {
+            **os.environ,
+            "BUDGET_SEC": str(budget),
+            **state_env,  # a stream's carried state, if any
+            # Budget signals (REEF_EVAL_MAX_TOKENS, ...) the command may pace on.
+            **spec.agent.get("env", {}),
+        }
+        # Cancelling this coroutine (Ctrl-C) does not stop its thread, so the
+        # thread is told: it still has a command and a judge to kill.
+        stop = threading.Event()
         try:
-            returncode, stderr = await asyncio.to_thread(
-                _run_command,
-                command,
-                {
-                    **_environment(),
-                    "JUDGE_URL": judge_url,
-                    "BUDGET_SEC": str(budget),
-                    **state_env,  # a stream's carried state, if any
-                    # Budget signals (REEF_EVAL_MAX_TOKENS, ...) the command may pace on.
-                    **spec.agent.get("env", {}),
-                },
-                float(budget),
+            return await asyncio.to_thread(
+                _run_local, judge_dir, workdir, command, env, float(budget), stop
             )
-            error = None
-            # None is the budget spent: a normal ending.
-            if returncode not in (None, 0):
-                error = f"agent command exited {returncode}: {stderr[-500:]}"
-
-            token = (data_dir / ".verifier_token").read_text()
-            final = await asyncio.to_thread(_get_json, f"{verifier_url}/final", token)
         finally:
-            judge.kill()
-            judge.wait()
-
-        submissions = final.get("submissions", [])
-        with (workdir / "submissions.jsonl").open("w") as f:
-            for entry in submissions:
-                f.write(json.dumps({"t": entry["t"], "score": entry["score"]}) + "\n")
-        return EpisodeResult(
-            rewards={"reward": float(final["reward"])},
-            uri=f"local://{workdir}",
-            trace=tuple(TracePoint(t=e["t"], score=e["score"]) for e in submissions),
-            error=error,
-            usage={"n_submissions": float(len(submissions))},
-        )
+            stop.set()
 
 
-_JUDGE_KEYS = {signing.KEY_VARIABLE, "JUDGE_SIGNING_KEY"}
+def _run_local(
+    judge_dir: Path,
+    workdir: Path,
+    command: str,
+    env: dict[str, str],
+    budget_sec: float,
+    stop: threading.Event,
+) -> EpisodeResult:
+    """One local episode, start to finish: judge up, command run, final grade.
 
-
-def _environment() -> dict[str, str]:
-    """This process's environment, for a process started on its behalf.
-
-    Without the judge signing key, under either of its names. A Harbor
-    episode in the same process puts that key in the environment for Compose
-    to read, and a local agent command that inherited it could sign any
-    result it liked for the container episodes that follow. A local judge
-    that inherited it would sign and seal its reply, and this executor reads
-    that reply directly: it would record the session score in place of the
-    final grade.
+    Everything it starts is gone when it returns, however it returns.
     """
-    return {k: v for k, v in os.environ.items() if k not in _JUDGE_KEYS}
+    data_dir = workdir / "judge_data"
+    judge, judge_url, verifier_url = _start_judge(
+        judge_dir, data_dir, workdir / "judge.log"
+    )
+    try:
+        returncode, stderr = _run_command(
+            command, {**env, "JUDGE_URL": judge_url}, budget_sec, stop
+        )
+        if stop.is_set():
+            return EpisodeResult(rewards={}, error="cancelled")
+        error = None
+        # None is the budget spent: a normal ending.
+        if returncode not in (None, 0):
+            error = f"agent command exited {returncode}: {stderr[-500:]}"
+
+        token = (data_dir / ".verifier_token").read_text()
+        final = _get_json(f"{verifier_url}/final", token)
+    finally:
+        judge.kill()
+        judge.wait()
+
+    submissions = final.get("submissions", [])
+    with (workdir / "submissions.jsonl").open("w") as f:
+        for entry in submissions:
+            f.write(json.dumps({"t": entry["t"], "score": entry["score"]}) + "\n")
+    return EpisodeResult(
+        rewards={"reward": float(final["reward"])},
+        uri=f"local://{workdir}",
+        trace=tuple(TracePoint(t=e["t"], score=e["score"]) for e in submissions),
+        error=error,
+        usage={"n_submissions": float(len(submissions))},
+    )
 
 
 def _run_command(
-    command: str, env: dict[str, str], timeout_sec: float
+    command: str, env: dict[str, str], timeout_sec: float, stop: threading.Event
 ) -> tuple[int | None, str]:
     """Run the agent's shell command; returns ``(exit code, stderr tail)``.
 
-    The exit code is ``None`` when the budget ran out. The command gets its
-    own process group, and the whole group is killed the moment the shell
-    exits or the budget ends: killing only the shell would leave everything
-    it started (a subshell, a pipeline, a backgrounded worker) running past
-    the deadline.
+    The exit code is ``None`` when the budget ran out or *stop* was set. The
+    command gets its own process group, and the whole group is killed the
+    moment the shell exits, the budget ends or *stop* is set: killing only
+    the shell would leave everything it started (a subshell, a pipeline, a
+    backgrounded worker) running past the deadline. A group of its own also
+    means the terminal's Ctrl-C does not reach it, so *stop* has to.
 
     Output goes to files, not pipes. Waiting on a pipe means waiting for
     every process that inherited it, so a backgrounded worker would keep the
@@ -168,7 +174,7 @@ def _run_command(
             start_new_session=True,
         )
         try:
-            exited = _wait_unreaped(proc, timeout_sec)
+            exited = _wait_unreaped(proc, timeout_sec, stop)
         finally:
             _kill_group(proc)
             proc.wait()  # the shell is dead or dying: reap it
@@ -180,28 +186,30 @@ def _run_command(
     return (proc.returncode if exited else None), tail
 
 
-def _wait_unreaped(proc: subprocess.Popen, timeout_sec: float) -> bool:
-    """Wait until *proc* exits or the timeout passes; True if it exited.
+def _wait_unreaped(
+    proc: subprocess.Popen, timeout_sec: float, stop: threading.Event
+) -> bool:
+    """Wait until *proc* exits, the timeout passes or *stop* is set; True if
+    it exited."""
+    deadline = time.monotonic() + timeout_sec
+    while not _has_exited(proc):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stop.wait(min(0.02, remaining)):
+            return False
+    return True
 
-    Where the platform allows, the exit is observed without reaping the
-    process, so its pid (which is also its group's id) still belongs to it
-    when :func:`_kill_group` signals the group. Reaped first, the pid could
-    be handed to an unrelated process in between.
+
+def _has_exited(proc: subprocess.Popen) -> bool:
+    """Whether *proc* has exited, where the platform allows without reaping it.
+
+    Unreaped, its pid (which is also its group's id) still belongs to it when
+    :func:`_kill_group` signals the group. Reaped first, the pid could be
+    handed to an unrelated process in between.
     """
     if not hasattr(os, "waitid"):  # pragma: no cover - e.g. macOS before 3.13
-        try:
-            proc.wait(timeout=timeout_sec)
-            return True
-        except subprocess.TimeoutExpired:
-            return False
-    deadline = time.monotonic() + timeout_sec
-    while True:
-        if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
-            return True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(0.02, remaining))
+        return proc.poll() is not None
+    options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    return os.waitid(os.P_PID, proc.pid, options) is not None
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -219,7 +227,7 @@ def _start_judge(
     log: Path,
     attempts: int = 3,
     *,
-    signing_key: str | None = None,
+    signing_key: str = "",
 ) -> tuple[subprocess.Popen, str, str]:
     """Start the judge and wait for both its ports, retrying a lost race.
 
@@ -235,14 +243,14 @@ def _start_judge(
             judge = subprocess.Popen(
                 [sys.executable, str(judge_dir / "judge_server.py")],
                 env={
-                    **_environment(),
+                    **os.environ,
                     "PORT": str(port),
                     "VERIFIER_PORT": str(verifier_port),
                     "JUDGE_DIR": str(judge_dir),
                     "DATA_DIR": str(data_dir),
-                    # Only on request (the test suite): a local judge does
-                    # not sign, since nothing here would check it.
-                    **({"JUDGE_SIGNING_KEY": signing_key} if signing_key else {}),
+                    # Unsigned unless asked (the tests do): this process asks
+                    # the judge itself, so there is nothing to prove.
+                    signing.KEY_VARIABLE: signing_key,
                 },
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,

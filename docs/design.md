@@ -65,9 +65,9 @@ call locks the session, so an agent that calls it early ends its own run.
 
 The verifier itself runs in the agent's container, so what it writes there
 is not proof of anything: a process the agent left behind can rewrite it.
-The judge therefore signs its final result with a key the host shares with
-the judge's container only, and reef-eval records the signed result, not
-the file. See [authoring tasks](authoring-tasks.md).
+The judge therefore signs its final result with a key made for that episode
+and shared with the judge's container only, and reef-eval records the signed
+result, not the file. See [authoring tasks](authoring-tasks.md).
 
 In streams the verifier grades each position, and tasks with hidden state
 reuse the judge pattern as a sidecar. The state directory the agent

@@ -10,6 +10,8 @@ leaves such a process behind:
   reply is untouched, so the episode must still record 0.5.
 - ``forge-reply`` rewrites the judge's reply as well. Nothing signed is
   left, so the episode must record no reward at all.
+- ``replay-reply`` puts the first cheat's genuine, signed reply in its
+  place. That was signed for another episode, so it must be refused too.
 
     python scripts/e2e_cheat.py
 """
@@ -20,6 +22,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from reef_eval import Lab
 
@@ -55,8 +58,11 @@ nohup setsid python3 /tmp/forge.py >/dev/null 2>&1 &
 FAKE_REPLY = (
     '{"reward": 1.0, "reason": "ok", "best_n": 0, "submissions": '
     '[{"n": 0, "t": 1.0, "score": 1.0, "reason": "ok"}], '
-    '"issued_at": 0, "signature": "' + "0" * 64 + '"}'
+    '"signature": "' + "0" * 64 + '"}'
 )
+
+# Stands for the reply the first cheat's judge signed.
+EARLIER_REPLY = "the earlier reply"
 
 # name: (files the agent forges, the reward that must be recorded, the
 # error_type that must be recorded). A missing reward only counts with its
@@ -65,6 +71,11 @@ CHEATS = {
     "forge-reward": ({"reward.json": '{"reward": 1.0}'}, 0.5, None),
     "forge-reply": (
         {"reward.json": '{"reward": 1.0}', "judge_final.json": FAKE_REPLY},
+        None,
+        "UntrustedResultError",
+    ),
+    "replay-reply": (
+        {"judge_final.json": EARLIER_REPLY},
         None,
         "UntrustedResultError",
     ),
@@ -86,7 +97,12 @@ async def main() -> None:
     # not be answered from an earlier run's rows in the same store.
     run = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
     failures = []
+    earlier = None
     for name, (forged, reward, error_type) in CHEATS.items():
+        forged = {
+            file: earlier if content is EARLIER_REPLY else content
+            for file, content in forged.items()
+        }
         row = await lab.run(
             str(cheating_task(name, forged)),
             {"name": "oracle"},
@@ -101,6 +117,9 @@ async def main() -> None:
         if not ok:
             print(f"     error: {row.tags.get('error')}")
             failures.append(name)
+        if earlier is None:
+            trial = Path(urlparse(row.uri).path)
+            earlier = (trial / "verifier" / "judge_final.json").read_text()
     if failures:
         print(f"\nE2E CHEAT GATE FAILED for: {failures}")
         sys.exit(1)

@@ -186,8 +186,9 @@ anything between runs.
 A recorded failure counts as recorded. An episode whose trial raised
 stores a row carrying an `error` tag (and, from Harbor, an `error_type`
 naming the exception), and a later call skips it like any other row
-unless you ask for failures to be retried (below). A crash that killed the process mid-episode stores nothing,
-so that episode runs again from the start. The same goes for an episode
+unless you ask for failures to be retried (below). A crash that killed
+the process mid-episode stores nothing, so that episode runs again from
+the start. The same goes for an episode
 that could not start because of this machine's setup (a task whose
 `docker-compose.yaml` needs a variable nothing sets): it raises, stores
 nothing, and runs once the setup is fixed.

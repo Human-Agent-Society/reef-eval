@@ -59,13 +59,9 @@ class Lab:
         self.executor: Executor = executor or HarborExecutor(self.root / "trials")
         self.retry_errors = retry_errors
         self._semaphore = asyncio.Semaphore(concurrency)
-        # In-flight episode deduplication: the first caller for a key runs the
-        # executor; concurrent callers with the same key await its result
-        # instead of racing on a second execution and a duplicate insert.
-        # One asyncio task == one thread, so the claim check-and-set below is
-        # atomic as long as it stays await-free; the lock documents that.
+        # The episodes running now, by key: a concurrent identical call
+        # awaits the first one's result instead of running it twice.
         self._inflight: dict[str, asyncio.Future[Row]] = {}
-        self._inflight_lock = asyncio.Lock()
         self._warned_no_judge = False
 
     # ------------------------------------------------------------- episodes
@@ -123,20 +119,24 @@ class Lab:
             logger.info("skip %s (already recorded)", key)
             return existing
 
-        # Claim leadership for this key. Only the leader executes; identical
-        # concurrent callers find the in-flight future and await it, so the
-        # executor runs exactly once and every caller gets the same Row.
-        async with self._inflight_lock:
-            in_flight = self._inflight.get(key)
-            if in_flight is None:
-                leader = True
-                in_flight = asyncio.get_running_loop().create_future()
-                self._inflight[key] = in_flight
-            else:
-                leader = False
-
-        if not leader:
-            return await in_flight
+        # Only one caller, the leader, executes a key. Identical concurrent
+        # callers find its in-flight future and await that, so the executor
+        # runs exactly once and every caller gets the same Row. Nothing is
+        # awaited between looking for a claim and making one, so two callers
+        # cannot both become the leader.
+        while (leading := self._inflight.get(key)) is not None:
+            try:
+                # Shielded: cancelling this caller must not cancel the future
+                # that the leader and the other callers share.
+                return await asyncio.shield(leading)
+            except asyncio.CancelledError:
+                me = asyncio.current_task()
+                if me is None or me.cancelling():
+                    raise
+                # The leader was cancelled, not this caller, so the episode
+                # is still wanted: claim it, or wait for whoever just did.
+        in_flight: asyncio.Future[Row] = asyncio.get_running_loop().create_future()
+        self._inflight[key] = in_flight
 
         try:
             async with self._semaphore:
@@ -192,10 +192,13 @@ class Lab:
             in_flight.set_result(row)
             return row
         except BaseException as exc:
-            # Executor failure or cancellation: surface the same outcome to
-            # every waiter and release the claim so a later call can retry.
-            # Nothing has been stored, so the store stays duplicate-free.
-            if not in_flight.done():
+            # Release the claim so a later call can retry. A failure is every
+            # waiter's outcome too; a cancellation is only this caller's, and
+            # a waiter takes over. Nothing has been stored, so the store
+            # stays duplicate-free.
+            if isinstance(exc, asyncio.CancelledError):
+                in_flight.cancel()
+            else:
                 in_flight.set_exception(exc)
                 # With no concurrent caller waiting, nobody reads the future,
                 # and asyncio would log "exception was never retrieved" for a
@@ -213,12 +216,22 @@ class Lab:
         Each entry is a kwargs dict for :meth:`run`. Order of results matches
         the order of calls.
 
-        An episode that raises does not stop the others: every call runs to
-        its end and stores its row first, and then the first failure is
-        raised. Re-running the same calls therefore repeats only what failed.
+        An episode that raises does not stop the others: it is logged, every
+        other call runs to its end and stores its row, and then the first
+        failure is raised. Re-running the same calls therefore repeats only
+        what failed.
         """
+
+        async def run(call: dict[str, Any]) -> Row:
+            try:
+                return await self.run(**call)
+            except Exception as error:
+                # Now, not hours later when the last episode has finished.
+                logger.error("%s raised: %r", call.get("task"), error)
+                raise
+
         results = await asyncio.gather(
-            *(self.run(**call) for call in calls), return_exceptions=True
+            *(run(call) for call in calls), return_exceptions=True
         )
         failures = [r for r in results if isinstance(r, BaseException)]
         if failures:

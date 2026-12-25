@@ -24,8 +24,9 @@ Agent port (``PORT``, default 8082), the URL handed to the agent as
 - ``POST /submit``: body = the raw solution file. Scores it, appends to
   the submission log, returns ``{"n", "score", "reason", "best", "remaining"}``.
   Over budget or too soon returns 429; a body over ``max_submission_bytes``
-  returns 413 and one without a valid ``Content-Length`` returns 411, both
-  without counting as a submission.
+  returns 413, one without a valid ``Content-Length`` returns 411, and one
+  that ends before its declared length returns 400, none of them counting
+  as a submission.
 - ``GET /status``: ``{"used", "remaining", "best"}``.
 - ``GET /final``: 403. Finalization is a verifier-only capability; the
   agent cannot trigger or observe hidden evaluation.
@@ -59,13 +60,11 @@ allows a host, not a port), which is why the final grade is sealed.
 The final result is signed. The verifier that fetches it runs in the
 agent's container, where a process the agent left behind can rewrite
 whatever the verifier writes down, so the files there prove nothing by
-themselves. When ``JUDGE_SIGNING_KEY`` is set (reef-eval passes a key that
-exists only on the host and in this container), ``/final`` adds
-``issued_at`` and a ``signature``: an HMAC-SHA256 over the rest of the
-result. The host recomputes it, so a result that was edited, invented, or
-copied from an earlier episode is refused instead of recorded. The result
-also names its judge (``judge``: the SHA-256 of ``score.py``), so one
-task's signed result cannot stand in for another's.
+themselves. When ``JUDGE_SIGNING_KEY`` is set (reef-eval makes a key for
+each episode and gives it to this container alone), ``/final`` adds a
+``signature``: an HMAC-SHA256 over the rest of the result. The host
+recomputes it, so a result that was edited, invented, or copied from any
+other episode is refused instead of recorded.
 
 With a key the final grade is also sealed. The agent can reach the
 verifier port (the network allows a host, not a port), so whatever
@@ -75,17 +74,20 @@ carries the best *session* score, which ``/status`` already shows, as its
 encrypted under the key in ``sealed``. An agent that finalizes early ends
 its own session and learns nothing it did not know.
 
-Environment: ``JUDGE_SIGNING_KEY`` (optional, see above), ``PORT`` (default 8082), ``VERIFIER_PORT`` (default
+Environment: ``PORT`` (default 8082), ``VERIFIER_PORT`` (default
 ``PORT + 1``), ``JUDGE_DIR`` (where score.py etc. live; defaults to this
-file's directory), ``DATA_DIR`` (payload storage, default ``/judge/data``).
+file's directory), ``DATA_DIR`` (payload storage, default ``/judge/data``),
+``JUDGE_SIGNING_KEY`` (optional, see above).
 """
 
+import contextlib
 import hashlib
 import hmac
 import importlib.util
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -97,6 +99,10 @@ PORT = int(os.environ.get("PORT", "8082"))
 VERIFIER_PORT = int(os.environ.get("VERIFIER_PORT", str(PORT + 1)))
 VERIFIER_TOKEN = secrets.token_hex(32)
 DEFAULT_MAX_SUBMISSION_BYTES = 64 * 1024 * 1024
+# How long a refused upload is still read (and thrown away): in all, and
+# while nothing arrives.
+LINGER_SEC = 30
+LINGER_IDLE_SEC = 5
 # Taken out of the environment at once: score.py may start processes, and
 # they have no business inheriting it.
 SIGNING_KEY = os.environ.pop("JUDGE_SIGNING_KEY", "")
@@ -122,11 +128,6 @@ def seal(secret: dict, key: str, nonce: bytes) -> str:
         stream += hmac.new(stream_key, block, hashlib.sha256).digest()
         counter += 1
     return bytes(a ^ b for a, b in zip(text, stream, strict=False)).hex()
-
-
-# Which judge this is: the digest of its scoring rule. The host computes the
-# same from the task directory.
-JUDGE_ID = hashlib.sha256((JUDGE_DIR / "score.py").read_bytes()).hexdigest()
 
 
 def sign(result: dict, key: str) -> str:
@@ -242,10 +243,6 @@ class Judge:
                 if self.finalized is not None:
                     return self.finalized
             result = self._compute_final()
-            # Wall-clock time, so the host can tell this episode's result
-            # from one issued during an earlier episode.
-            result["issued_at"] = time.time()
-            result["judge"] = JUDGE_ID
             if SIGNING_KEY:
                 # The final grade leaves here sealed. In the clear goes only
                 # what the agent can already see: its best session score.
@@ -345,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path != "/submit":
-            self._reply(404, {"error": "unknown path"})
+            self._refuse(404, {"error": "unknown path"})
             return
         try:
             length = int(self.headers.get("Content-Length", ""))
@@ -363,14 +360,28 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
-        code, payload = judge.submit(self.rfile.read(length))
+        body = self.rfile.read(length)
+        if len(body) < length:
+            self._refuse(400, {"error": "the upload was cut short"})
+            return
+        code, payload = judge.submit(body)
         self._reply(code, payload)
 
     def _refuse(self, code: int, payload: dict) -> None:
-        """Reply without reading the body, then drop the connection: the
-        unread body would otherwise be parsed as the next request."""
+        """Reply to a request whose body was not read, and drop the connection.
+
+        The rest of the body is read and thrown away first. Closing a socket
+        with unread data in it resets the connection, and a client still
+        sending would then see a broken pipe in place of the reason.
+        """
         self.close_connection = True
-        self._reply(code, payload, {"Connection": "close"})
+        with contextlib.suppress(OSError):  # the client has gone away
+            self._reply(code, payload, {"Connection": "close"})
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(LINGER_IDLE_SEC)
+            deadline = time.monotonic() + LINGER_SEC
+            while time.monotonic() < deadline and self.rfile.read1(65536):
+                pass
 
     def log_message(self, *args):
         pass  # keep container logs quiet

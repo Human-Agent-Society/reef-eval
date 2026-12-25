@@ -8,9 +8,11 @@ the same ground without Docker.
 
 import importlib.util
 import json
-import time
+import shutil
+import stat
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,7 +30,6 @@ def final(**changes):
         "reason": "ok",
         "best_n": 0,
         "submissions": [{"n": 0, "t": 1.5, "score": 0.5, "reason": "ok"}],
-        "issued_at": 1000.0,
     }
     result.update(changes)
     return result
@@ -48,7 +49,7 @@ def write(tmp_path, result) -> Path:
 
 
 def test_a_signed_result_is_read_back(tmp_path):
-    result = signing.read_final(write(tmp_path, signed()), KEY, 990.0, 1010.0)
+    result = signing.read_final(write(tmp_path, signed()), KEY)
     assert result["reward"] == 0.5
 
 
@@ -72,13 +73,14 @@ def test_the_judge_and_the_host_sign_alike():
     [
         (lambda r: {**r, "reward": 1.0}, "does not match"),
         (lambda r: {**r, "submissions": []}, "does not match"),
-        (lambda r: {**r, "issued_at": 1005.0}, "does not match"),
+        (lambda r: {**r, "best_n": 3}, "does not match"),
         (lambda r: {k: v for k, v in r.items() if k != "signature"}, "no signature"),
         (lambda r: {**r, "signature": "0" * 64}, "does not match"),
         (lambda r: {**r, "signature": 7}, "no signature"),
         # compare_digest raises on text that is not ASCII; that must be a
         # refusal like any other, not a crash that loses the episode's row.
         (lambda r: {**r, "signature": "\u00e9" * 64}, "does not match"),
+        (lambda r: {**r, "signature": "\ud800" * 64}, "does not match"),
         (lambda r: "[" * 100_000, "not JSON"),
         (lambda r: [r], "not a result object"),
         (lambda r: "{not json", "not JSON"),
@@ -86,36 +88,16 @@ def test_the_judge_and_the_host_sign_alike():
 )
 def test_an_altered_or_unsigned_result_is_refused(tmp_path, tampered, why):
     with pytest.raises(signing.UntrustedResult, match=why):
-        signing.read_final(write(tmp_path, tampered(signed())), KEY, 990.0, 1010.0)
+        signing.read_final(write(tmp_path, tampered(signed())), KEY)
 
 
 def test_a_result_signed_with_another_key_is_refused(tmp_path):
-    """What an agent that invents its own key would produce."""
-    forged = signed(key="agent-made-this-up", reward=1.0)
+    """What an agent that invents its own key would produce, and also what a
+    genuine result from another episode looks like: each has its own key."""
+    assert signing.new_key() != signing.new_key()
+    forged = signed(key=signing.new_key(), reward=1.0)
     with pytest.raises(signing.UntrustedResult, match="does not match"):
-        signing.read_final(write(tmp_path, forged), KEY, 990.0, 1010.0)
-
-
-def test_a_result_from_an_earlier_episode_is_refused(tmp_path):
-    """Genuinely signed, by this key, for this task, but kept from a run
-    where the agent did better (a stream carries state between episodes)."""
-    kept = write(tmp_path, signed(issued_at=1000.0))
-    with pytest.raises(signing.UntrustedResult, match="replayed"):
-        signing.read_final(kept, KEY, 2000.0, 2600.0)
-    with pytest.raises(signing.UntrustedResult, match="replayed"):
-        signing.read_final(kept, KEY, 100.0, 900.0)
-
-
-def test_a_result_from_another_tasks_judge_is_refused(tmp_path):
-    """Every judge in the process signs with the same key, so the result
-    says which judge it is and the host checks it is this task's."""
-    mine = signing.judge_id(TEMPLATE)
-    ok = write(tmp_path, signed(judge=mine))
-    assert signing.read_final(ok, KEY, 990.0, 1010.0, judge=mine)["reward"] == 0.5
-
-    for other in (signed(judge="0" * 64), signed()):
-        with pytest.raises(signing.UntrustedResult, match="another task"):
-            signing.read_final(write(tmp_path, other), KEY, 990.0, 1010.0, judge=mine)
+        signing.read_final(write(tmp_path, forged), KEY)
 
 
 def test_an_enormous_file_is_refused_unread(tmp_path, monkeypatch):
@@ -123,7 +105,7 @@ def test_an_enormous_file_is_refused_unread(tmp_path, monkeypatch):
     monkeypatch.setattr(signing, "MAX_FINAL_BYTES", 100)
     write(tmp_path, json.dumps(signed()) + " " * 200)
     with pytest.raises(signing.UntrustedResult, match="too large"):
-        signing.read_final(tmp_path, KEY, 990.0, 1010.0)
+        signing.read_final(tmp_path, KEY)
 
 
 def test_a_link_where_the_result_should_be_is_not_followed(tmp_path):
@@ -133,32 +115,31 @@ def test_a_link_where_the_result_should_be_is_not_followed(tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     real = write(elsewhere, signed())
-    assert signing.read_final(elsewhere, KEY, 990.0, 1010.0)["reward"] == 0.5
+    assert signing.read_final(elsewhere, KEY)["reward"] == 0.5
     verifier = tmp_path / "verifier"
     verifier.mkdir()
     (verifier / signing.FINAL_FILE).symlink_to(real / signing.FINAL_FILE)
     with pytest.raises(signing.UntrustedResult):
-        signing.read_final(verifier, KEY, 990.0, 1010.0)
+        signing.read_final(verifier, KEY)
 
 
 def test_a_missing_result_is_refused(tmp_path):
     with pytest.raises(signing.UntrustedResult, match="no judge_final.json"):
-        signing.read_final(tmp_path, KEY, 0.0, 1.0)
+        signing.read_final(tmp_path, KEY)
 
 
 def test_signed_nonsense_is_still_refused(tmp_path):
     with pytest.raises(signing.UntrustedResult, match="numeric reward"):
-        signing.read_final(write(tmp_path, signed(reward="high")), KEY, 990.0, 1010.0)
+        signing.read_final(write(tmp_path, signed(reward="high")), KEY)
 
 
-def test_the_key_is_made_once_and_an_exported_one_is_kept(monkeypatch):
-    monkeypatch.delenv(signing.KEY_VARIABLE, raising=False)
-    first = signing.judge_key()
-    assert len(first) == 64
-    assert signing.judge_key() == first
-
-    monkeypatch.setenv(signing.KEY_VARIABLE, "mine")
-    assert signing.judge_key() == "mine"
+def test_the_key_goes_to_the_judge_service_and_is_gone_afterwards():
+    with signing.judge_overlay(KEY) as overlay:
+        assert json.loads(overlay.read_text()) == {
+            "services": {"judge": {"environment": {"JUDGE_SIGNING_KEY": KEY}}}
+        }
+        assert stat.S_IMODE(overlay.parent.stat().st_mode) == 0o700
+    assert not overlay.parent.exists()
 
 
 # ------------------------------------------------ what the executor does
@@ -166,7 +147,7 @@ def test_the_key_is_made_once_and_an_exported_one_is_kept(monkeypatch):
 
 def outcome(tmp_path, **kwargs):
     defaults = dict(claimed={"reward": 0.5}, error=None, error_type=None)
-    return _trusted_outcome(tmp_path, KEY, (990.0, 1010.0), **{**defaults, **kwargs})
+    return _trusted_outcome(tmp_path, KEY, **{**defaults, **kwargs})
 
 
 def test_the_signed_reward_replaces_whatever_the_container_reported(tmp_path):
@@ -206,12 +187,91 @@ def test_a_trial_that_never_reached_grading_keeps_its_own_error(tmp_path):
     assert (error, error_type) == ("image failed", "SandboxBuildFailedError")
 
 
+def test_a_verifier_that_was_turned_off_is_not_a_forgery(tmp_path):
+    """``verifier={"disable": True}``: no reward was asked for, none came."""
+    assert outcome(tmp_path, claimed={}) == ({}, (), None, None)
+
+
 def test_which_episodes_come_back_signed(tmp_path):
     assert _signs_results(TEMPLATE, {})
     assert _signs_results(TEMPLATE, {"environment": {"type": "docker"}})
-    # Another backend starts the judge where this process's key cannot reach.
+    # Another backend may start the judge where the key does not reach it.
     assert not _signs_results(TEMPLATE, {"environment": {"type": "modal"}})
-    assert not _signs_results(tmp_path, {})  # no compose file, no key passed
+    custom = {"environment": {"type": None, "import_path": "mine:Environment"}}
+    assert not _signs_results(TEMPLATE, custom)
+    assert not _signs_results(tmp_path, {})  # not a judge-backed task
+
+
+@pytest.mark.parametrize("missing", ["the service", "a judge that signs"])
+def test_a_task_whose_judge_cannot_sign_is_left_alone(tmp_path, missing):
+    """Adding a key to a service the task does not have would stop Compose,
+    and a judge from before signing would have its honest result refused."""
+    environment = tmp_path / "environment"
+    shutil.copytree(TEMPLATE / "environment", environment)
+    assert signing.is_signed_task(tmp_path)
+    if missing == "the service":
+        compose = environment / "docker-compose.yaml"
+        compose.write_text(compose.read_text().replace("judge:", "scorer:"))
+    else:
+        (environment / "judge_server.py").write_text("print('an older judge')")
+    assert not signing.is_signed_task(tmp_path)
+
+
+async def test_each_episode_gets_its_own_key_and_its_own_compose_file(
+    tmp_path, monkeypatch
+):
+    """Two episodes through the executor with Harbor's Trial replaced: what
+    reaches Compose, and which reply is believed."""
+    config = pytest.importorskip("harbor.models.trial.config")
+    from harbor.trial import trial as harbor_trial
+
+    from reef_eval.executors import HarborExecutor
+    from reef_eval.types import EpisodeSpec
+
+    own = tmp_path / "own.yaml"
+    own.write_text("services: {}")
+    keys, replies = [], []
+
+    class FakeTrial:
+        def __init__(self, config):
+            self.config = config
+            trial_dir = tmp_path / f"trial-{len(keys)}"
+            (trial_dir / "verifier").mkdir(parents=True)
+            self.paths = SimpleNamespace(trial_dir=trial_dir)
+
+        @classmethod
+        async def create(cls, config):
+            return cls(config)
+
+        async def run(self):
+            first, overlay = self.config.environment.extra_docker_compose
+            assert first == own  # the caller's own file is still there
+            judge = json.loads(overlay.read_text())["services"]["judge"]
+            keys.append(judge["environment"]["JUDGE_SIGNING_KEY"])
+            # The first episode is honest; the second hands in its reply.
+            replies.append(replies[0] if replies else signed(key=keys[0]))
+            write(self.paths.trial_dir / "verifier", replies[-1])
+            return SimpleNamespace(
+                verifier_result=SimpleNamespace(rewards={"reward": 0.5}),
+                exception_info=None,
+                trial_uri=self.paths.trial_dir.as_uri(),
+                agent_result=None,
+            )
+
+    monkeypatch.setattr(harbor_trial, "Trial", FakeTrial)
+    assert config.TrialConfig  # the real one, so the field names are checked
+    executor = HarborExecutor(tmp_path / "trials")
+    spec = EpisodeSpec(
+        str(TEMPLATE),
+        {"name": "oracle"},
+        {"environment": {"extra_docker_compose": [own]}},
+    )
+    honest, replayed = await executor.execute(spec), await executor.execute(spec)
+
+    assert keys[0] != keys[1]
+    assert honest.rewards == {"reward": 0.5}
+    assert replayed.rewards == {}
+    assert replayed.error_type == UNTRUSTED
 
 
 # ------------------------------------------------------ the judge's side
@@ -229,7 +289,6 @@ def _final_from(judge_url_pair):
 def test_a_judge_given_a_key_signs_what_the_verifier_saves(tmp_path, monkeypatch):
     """The whole path short of Docker: a real judge with the key, the
     template verifier's own finalize(), and the host's check."""
-    started = time.time()
     proc, agent_url, verifier_url = _start_judge(
         TEMPLATE / "environment",
         tmp_path / "data",
@@ -256,15 +315,14 @@ def test_a_judge_given_a_key_signs_what_the_verifier_saves(tmp_path, monkeypatch
     verifier_dir.mkdir()
     (verifier_dir / signing.FINAL_FILE).write_text(json.dumps(reply))
 
-    result = signing.read_final(
-        verifier_dir, KEY, started, time.time(), judge=signing.judge_id(TEMPLATE)
-    )
+    result = signing.read_final(verifier_dir, KEY)
     assert result["reward"] == 0.5
     assert [s["score"] for s in result["submissions"]] == [0.5]
 
 
 def test_a_judge_without_a_key_does_not_pretend_to_sign(tmp_path, monkeypatch):
-    monkeypatch.delenv("JUDGE_SIGNING_KEY", raising=False)
+    # Not even with one exported around it: a local run's judge gets none.
+    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
     proc, agent_url, verifier_url = _start_judge(
         TEMPLATE / "environment", tmp_path / "data", tmp_path / "judge.log"
     )
@@ -274,10 +332,9 @@ def test_a_judge_without_a_key_does_not_pretend_to_sign(tmp_path, monkeypatch):
         proc.kill()
         proc.wait()
     assert "signature" not in reply
-    assert "issued_at" in reply
 
 
-def test_the_key_does_not_stay_in_the_judges_environment(tmp_path, monkeypatch):
+def test_the_key_does_not_stay_in_the_judges_environment(tmp_path):
     """score.py may start processes (string-compression runs submitted code),
     and they inherit the judge's environment."""
     judge_dir = tmp_path / "judge"
@@ -302,26 +359,6 @@ def test_the_key_does_not_stay_in_the_judges_environment(tmp_path, monkeypatch):
         proc.kill()
         proc.wait()
     assert scored["score"] == 1.0, "score.py could read the signing key"
-
-
-async def test_a_local_command_never_sees_the_signing_key(tmp_path, monkeypatch):
-    """One process can run a container episode and a local one. The key the
-    first leaves in the environment must not reach the second's command,
-    which could sign whatever it liked with it."""
-    from reef_eval import Lab
-    from reef_eval.executors import LocalExecutor
-
-    monkeypatch.setenv(signing.KEY_VARIABLE, KEY)
-    seen = tmp_path / "seen"
-    lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
-    await lab.run(
-        str(TEMPLATE),
-        {
-            "command": f'echo "key=${{{signing.KEY_VARIABLE}:-none}}" > {seen}',
-            "override_timeout_sec": 10,
-        },
-    )
-    assert seen.read_text().strip() == "key=none"
 
 
 # ------------------------------------------------- the sealed final grade
@@ -365,13 +402,12 @@ def test_the_host_opens_what_the_judge_seals():
 
 
 def test_an_agent_that_reaches_the_verifier_port_does_not_see_the_final_grade(
-    tmp_path, monkeypatch
+    tmp_path,
 ):
     """The agent can call /token and /final itself (the network allows the
     judge as a host, not port by port). With hidden tests in final.py, what
     comes back in the clear must be only its session score; the final grade
     is for the host."""
-    started = time.time()
     proc, agent_url, verifier_url = _start_judge(
         SYMBOLIC / "environment",
         tmp_path / "data",
@@ -403,9 +439,7 @@ def test_an_agent_that_reaches_the_verifier_port_does_not_see_the_final_grade(
     verifier_dir = tmp_path / "verifier"
     verifier_dir.mkdir()
     (verifier_dir / signing.FINAL_FILE).write_bytes(reply_bytes)
-    result = signing.read_final(
-        verifier_dir, KEY, started, time.time(), judge=signing.judge_id(SYMBOLIC)
-    )
+    result = signing.read_final(verifier_dir, KEY)
     assert result["reward"] == pytest.approx(hidden)
     assert result["session_reward"] == session["score"]
 
@@ -417,18 +451,18 @@ def test_a_sealed_part_that_was_swapped_or_cut_is_refused(tmp_path):
         sealed=seal({"reward": 0.9, "reason": "ok"}, KEY, nonce), nonce=nonce.hex()
     )
     good["signature"] = signing.sign(good, KEY)
-    opened = signing.read_final(write(tmp_path, good), KEY, 990.0, 1010.0)
+    opened = signing.read_final(write(tmp_path, good), KEY)
     assert opened["reward"] == 0.9
 
     swapped = {**good, "sealed": seal({"reward": 1.0, "reason": "ok"}, KEY, nonce)}
     with pytest.raises(signing.UntrustedResult, match="does not match"):
-        signing.read_final(write(tmp_path, swapped), KEY, 990.0, 1010.0)
+        signing.read_final(write(tmp_path, swapped), KEY)
 
     # Signed by the judge, yet unreadable: refused, not half-trusted.
     cut = final(sealed="zz", nonce=nonce.hex())
     cut["signature"] = signing.sign(cut, KEY)
     with pytest.raises(signing.UntrustedResult, match="sealed"):
-        signing.read_final(write(tmp_path, cut), KEY, 990.0, 1010.0)
+        signing.read_final(write(tmp_path, cut), KEY)
 
 
 def test_the_length_of_the_sealed_part_says_nothing_about_the_grade():
@@ -456,7 +490,6 @@ async def test_a_local_run_records_the_final_grade_even_with_a_key_exported(
     from reef_eval import Lab
     from reef_eval.executors import LocalExecutor
 
-    monkeypatch.setenv("JUDGE_SIGNING_KEY", KEY)
     monkeypatch.setenv(signing.KEY_VARIABLE, KEY)
     hidden = json.loads((SYMBOLIC / "tests" / "grader_tests.json").read_text())[
         "final_cases"
