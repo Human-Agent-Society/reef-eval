@@ -37,6 +37,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from reef_eval import signing, trialfiles
 from reef_eval.submissions import load_trace
 from reef_eval.types import EpisodeResult, EpisodeSpec, TracePoint
 
@@ -113,33 +114,122 @@ class HarborExecutor:
         if state_dir:
             Path(state_dir).mkdir(parents=True, exist_ok=True)
             agent, overrides = apply_state_mount(agent, overrides, str(state_dir))
-        config = TrialConfig.model_validate(
-            {
-                "task": TaskConfig.model_validate(task_field).model_dump(),
-                "trials_dir": self.trials_dir,
-                "agent": agent,
-                **overrides,
-            }
-        )
-
-        trial = await Trial.create(config)
-        result = await trial.run()
+        signed = _signs_results(Path(spec.task), overrides)
+        key = signing.new_key()
+        with signing.judge_overlay(key) as overlay:
+            if signed:
+                overrides = _add_compose_file(overrides, overlay)
+            trial = await Trial.create(
+                TrialConfig.model_validate(
+                    {
+                        "task": TaskConfig.model_validate(task_field).model_dump(),
+                        "trials_dir": self.trials_dir,
+                        "agent": agent,
+                        **overrides,
+                    }
+                )
+            )
+            result = await trial.run()
 
         rewards = result.verifier_result.rewards if result.verifier_result else {}
-        error = (
-            result.exception_info.exception_message
-            if result.exception_info is not None
-            else None
-        )
-        trace = tuple(load_trace(trial.paths.trial_dir))
+        failure = result.exception_info
+        error = failure.exception_message if failure is not None else None
+        error_type = failure.exception_type if failure is not None else None
+        trace: tuple[TracePoint, ...]
+        if not signed:
+            trace = tuple(load_trace(trial.paths.trial_dir))
+        else:
+            # The log on disk is not read at all here: it sits beside the
+            # reward file, as rewritable as that is. The signed reply
+            # carries the submissions too.
+            rewards, trace, error, error_type = _trusted_outcome(
+                trial.paths.trial_dir / "verifier",
+                key,
+                claimed=dict(rewards),
+                error=error,
+                error_type=error_type,
+            )
         return EpisodeResult(
             rewards=dict(rewards),
             uri=result.trial_uri,
             trace=trace,
             error=error,
+            error_type=error_type,
+            # A trial with steps times the agent on each step instead.
+            agent_started=bool(result.agent_execution or result.step_results),
             usage=_harbor_usage(result.agent_result, len(trace)),
             agent_exit_code=_agent_exit_code(trial.paths.trial_dir),
         )
+
+
+UNTRUSTED = "UntrustedResultError"
+"""The ``error_type`` of an episode whose result could not be shown to be
+the judge's."""
+
+
+def _signs_results(task_dir: Path, overrides: dict[str, Any]) -> bool:
+    """Whether this episode's result will come back signed.
+
+    The judge has to know how to sign, and the key has to reach it, which is
+    certain only where Compose runs on this machine: Harbor's own Docker
+    backend. Results from any other are taken as Harbor reports them.
+    """
+    environment = overrides.get("environment") or {}
+    local_docker = (
+        environment.get("type") or "docker"
+    ) == "docker" and not environment.get("import_path")
+    return local_docker and signing.is_signed_task(task_dir)
+
+
+def _add_compose_file(overrides: dict[str, Any], path: Path) -> dict[str, Any]:
+    """*overrides* with one more Compose file for Harbor to merge over the
+    task's own."""
+    environment = dict(overrides.get("environment") or {})
+    environment["extra_docker_compose"] = [
+        *(environment.get("extra_docker_compose") or []),
+        path,
+    ]
+    return {**overrides, "environment": environment}
+
+
+def _trusted_outcome(
+    verifier_dir: Path,
+    key: str,
+    *,
+    claimed: dict[str, Any],
+    error: str | None,
+    error_type: str | None,
+) -> tuple[dict[str, Any], tuple[TracePoint, ...], str | None, str | None]:
+    """The episode's reward, trace and error, from the judge's signed result.
+
+    *claimed* is the reward Harbor read from the agent's container, where a
+    process the agent left running can rewrite it. It is never returned: the
+    signed result replaces it, and without one there is no reward at all.
+    """
+    try:
+        final = signing.read_final(verifier_dir, key)
+    except signing.UntrustedResult as untrusted:
+        if not claimed:
+            # Nothing was graded: the trial failed first, which is its own
+            # error, or the verifier was turned off, which is none at all.
+            return {}, (), error, error_type
+        logger.warning(
+            "refusing the reward in %s: %s (the container reported %s)",
+            verifier_dir,
+            untrusted,
+            claimed,
+        )
+        refusal = (
+            f"the reward could not be verified as the judge's: {untrusted}. "
+            f"The agent's container reported {claimed}."
+        )
+        return {}, (), refusal, UNTRUSTED
+    trace = tuple(
+        TracePoint(t=float(entry["t"]), score=float(entry["score"]))
+        for entry in final.get("submissions", [])
+        if isinstance(entry, dict) and "t" in entry and "score" in entry
+    )
+    return {"reward": float(final["reward"])}, trace, error, error_type
 
 
 def _unset_compose_vars(task_dir: Path) -> list[str]:
@@ -197,7 +287,8 @@ def _agent_exit_code(trial_dir: Path) -> int | None:
     """
     path = trial_dir / "agent" / "exit-code.txt"
     try:
-        return int(path.read_text().strip())
+        # The agent's own directory: see trialfiles. A real code is a few bytes.
+        return int(trialfiles.read_text(path, limit=64).strip())
     except (OSError, ValueError):
         return None
 
@@ -331,7 +422,12 @@ class LocalExecutor:
 
 
 def _start_judge(
-    judge_dir: Path, data_dir: Path, log: Path, attempts: int = 3
+    judge_dir: Path,
+    data_dir: Path,
+    log: Path,
+    attempts: int = 3,
+    *,
+    signing_key: str = "",
 ) -> tuple[subprocess.Popen, str, str]:
     """Start the judge and wait for both its ports, retrying a lost race.
 
@@ -352,6 +448,9 @@ def _start_judge(
                     "VERIFIER_PORT": str(verifier_port),
                     "JUDGE_DIR": str(judge_dir),
                     "DATA_DIR": str(data_dir),
+                    # Unsigned unless asked (the tests do): this process asks
+                    # the judge itself, so there is nothing to prove.
+                    signing.KEY_VARIABLE: signing_key,
                 },
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,

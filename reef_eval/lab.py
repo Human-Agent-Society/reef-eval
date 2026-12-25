@@ -157,6 +157,12 @@ class Lab:
                     **tags,
                     **used,
                     **({"error": result.error} if result.error else {}),
+                    **({"error_type": result.error_type} if result.error_type else {}),
+                    **(
+                        {"agent_started": True}
+                        if result.agent_started and (result.error or result.error_type)
+                        else {}
+                    ),
                     **(
                         {"agent_exit_code": result.agent_exit_code}
                         if result.agent_exit_code
