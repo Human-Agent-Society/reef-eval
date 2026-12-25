@@ -382,18 +382,25 @@ def test_a_process_left_behind_cannot_kill_the_cleanup(compression_judge):
 
 
 @needs_root
-def test_a_tree_too_deep_to_walk_by_path_is_deleted(compression_judge):
+@pytest.mark.parametrize("scratch", ["/tmp", "/dev/shm"])
+def test_a_tree_too_deep_to_walk_by_path_is_deleted(compression_judge, scratch):
     """Its bottom is past the longest path the system accepts, and past
-    Python's recursion limit."""
+    Python's recursion limit. (Where the filesystem lets it get that deep: in
+    a container /tmp, an overlay, does not, and /dev/shm does.)"""
     judge, _ = compression_judge
-    top = Path(f"/tmp/.reef-eval-test-deep-{os.getpid()}")
+    if not Path(scratch).is_dir():
+        pytest.skip(f"no {scratch} here")
+    top = Path(f"{scratch}/.reef-eval-test-deep-{os.getpid()}")
     try:
         parked = _submit(
             judge,
             f"import os\nos.mkdir({str(top)!r})\nos.chdir({str(top)!r})\n"
-            "for _ in range(20000):\n"
-            "    os.mkdir('d')\n"
-            "    os.chdir('d')\n"
+            "try:\n"
+            "    for _ in range(20000):\n"
+            "        os.mkdir('d')\n"
+            "        os.chdir('d')\n"
+            "except OSError:\n"
+            "    os.chdir('..')\n"
             "open('stash', 'w').write(PAYLOAD)\n" + ECHO,
             CORPUS,
         )
