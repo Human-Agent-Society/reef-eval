@@ -321,7 +321,7 @@ def _run_decompressor(program: Path, cwd: str) -> subprocess.CompletedProcess:
         stderr.seek(0)
         # One character past the corpus is enough to know it is not the corpus.
         return subprocess.CompletedProcess(
-            proc.args, proc.returncode, stdout.read(len(CORPUS) + 1), stderr.read(2000)
+            proc.args, proc.returncode, stdout.read(len(CORPUS) + 1), stderr.read()
         )
 
 
@@ -362,7 +362,11 @@ def grade(artifact: Path | None) -> dict:
         except RuntimeError as e:
             return {"reward": 0.0, "reason": f"cannot grade here: {e}"}
     if run.returncode != 0:
-        return {"reward": 0.0, "reason": f"decompressor failed: {run.stderr[:200]}"}
+        # The end of it: a traceback says what went wrong on its last line.
+        return {
+            "reward": 0.0,
+            "reason": f"decompressor failed: {run.stderr[-300:].strip()}",
+        }
     if run.stdout != CORPUS:
         return {"reward": 0.0, "reason": "round trip is not byte-exact"}
 

@@ -581,6 +581,15 @@ def test_a_decompressor_cannot_fill_the_disk_with_output(compression_judge):
     assert result["score"] == 0.0
 
 
+def test_a_decompressor_that_fails_is_told_why(compression_judge):
+    """The sandbox's own frames come first in the traceback, and used to be
+    all of it that fitted in the reason."""
+    judge, _ = compression_judge
+    result = _submit(judge, "raise ValueError('bad header')\n")
+    assert result["score"] == 0.0
+    assert result["reason"].endswith("ValueError: bad header")
+
+
 def test_the_sandbox_leaves_honest_submissions_alone(compression_judge):
     """Root or not, the reference solution still scores what it scored."""
     judge, _ = compression_judge
