@@ -110,6 +110,9 @@ async def main() -> None:
         )
         got = (row.rewards.get("reward"), row.tags.get("error_type"))
         ok = got == (reward, error_type)
+        # A refused run must also say the agent had started: --retry-errors
+        # goes by that, and must not hand a cheat another attempt.
+        ok = ok and bool(row.tags.get("agent_started")) == (error_type is not None)
         print(
             f"{'OK  ' if ok else 'FAIL'} {name}: reward={got[0]} error_type={got[1]}"
             f" (expected reward={reward} error_type={error_type})"
