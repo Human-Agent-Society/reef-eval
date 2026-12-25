@@ -121,14 +121,11 @@ async def test_a_failure_with_a_type_and_no_message_is_still_a_failure(tmp_path)
     assert row.rewards == {"reward": 1.0}
 
 
-@pytest.mark.parametrize(
-    "kind", ["UntrustedResultError", "RewardFileNotFoundError", "VerifierTimeoutError"]
-)
-async def test_an_agent_cannot_earn_a_retry_by_spoiling_its_result(tmp_path, kind):
-    """The agent ran, and something it left behind may be why there is no
-    score: a rewritten reply, a deleted reward file. Running that again would
-    give a bad run another chance, and drop the row that shows it."""
-    tags = {"error": "no usable result", "error_type": kind}
+async def test_an_agent_cannot_earn_a_retry_by_spoiling_its_result(tmp_path):
+    """Once the agent has started, it may be why there is no score: a deleted
+    reward file, a rewritten reply, a container it killed. Running that again
+    would give a bad run another chance, and drop the row that shows it."""
+    tags = {"error": "no reward file", "agent_started": True}
     row = await _run_after(tmp_path, tags)
     assert row.rewards == {}
     assert row.tags == tags

@@ -466,7 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run again any episode whose stored row has an error and no "
         "reward (a failed build, a judge that never started), unless the "
-        "agent had already run; by default a recorded failure is skipped like "
+        "agent had already started; by default a recorded failure is skipped like "
         "any other result",
     )
     p_run.set_defaults(func=cmd_run)
