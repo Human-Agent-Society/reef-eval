@@ -185,9 +185,9 @@ async def test_output_that_is_not_utf8_does_not_cost_the_grade(tmp_path):
     assert "exited 2" in failed.tags["error"]
 
 
-def _run_and_cancel(executor, spec, ready):
-    """Start the episode, cancel it once ``ready()``, and return how long the
-    whole thing took, with the executor's thread joined."""
+def _run_and_cancel(executor, spec, ready, gone):
+    """Start the episode, cancel it once ``ready()``, and return how long that
+    took to come back. By then ``gone()``: a retry may start right away."""
 
     async def run():
         task = asyncio.create_task(executor.execute(spec))
@@ -196,12 +196,21 @@ def _run_and_cancel(executor, spec, ready):
                 assert not task.done(), task.exception() or task.result()
                 await asyncio.sleep(0.02)
         task.cancel()
+        cancelled = time.monotonic()
         with pytest.raises(asyncio.CancelledError):
             await task
-        return time.monotonic()
+        assert gone()
+        return time.monotonic() - cancelled
 
-    cancelled = asyncio.run(run())
-    return time.monotonic() - cancelled
+    return asyncio.run(run())
+
+
+def _judge_is_down(url: str) -> bool:
+    try:
+        urllib.request.urlopen(f"{url}/health", timeout=5)
+    except urllib.error.URLError:
+        return True
+    return False
 
 
 def test_cancelling_stops_the_command_and_the_judge(tmp_path):
@@ -218,9 +227,10 @@ def test_cancelling_stops_the_command_and_the_judge(tmp_path):
         },
     )
 
-    assert _run_and_cancel(LocalExecutor(root=tmp_path), spec, started.exists) < 5
-    with pytest.raises(urllib.error.URLError):
-        urllib.request.urlopen(started.read_text().strip() + "/health", timeout=5)
+    def gone():
+        return _judge_is_down(started.read_text().strip())
+
+    assert _run_and_cancel(LocalExecutor(tmp_path), spec, started.exists, gone) < 5
 
 
 def test_cancelling_while_the_final_grade_is_computed(tmp_path):
@@ -235,8 +245,10 @@ def test_cancelling_while_the_final_grade_is_computed(tmp_path):
         "    time.sleep(30)\n"
         "    return {'reward': 1.0}\n"
     )
+    url = tmp_path / "url"
     submit = (
-        "import os, urllib.request; urllib.request.urlopen("
+        f"import os, urllib.request; open({str(url)!r}, 'w').write("
+        "os.environ['JUDGE_URL']); urllib.request.urlopen("
         "os.environ['JUDGE_URL'] + '/submit', data=b'{}')"
     )
     spec = EpisodeSpec(
@@ -251,7 +263,10 @@ def test_cancelling_while_the_final_grade_is_computed(tmp_path):
     def finalizing():
         return (tmp_path / "scoring").exists() and time.monotonic() > ends
 
-    assert _run_and_cancel(LocalExecutor(root=tmp_path), spec, finalizing) < 5
+    def gone():
+        return _judge_is_down(url.read_text())
+
+    assert _run_and_cancel(LocalExecutor(tmp_path), spec, finalizing, gone) < 5
 
 
 def test_cancelling_while_the_judge_starts(tmp_path, monkeypatch):
@@ -272,9 +287,12 @@ def test_cancelling_while_the_judge_starts(tmp_path, monkeypatch):
         lambda *args: ran.append(args) or (0, ""),
     )
     spec = EpisodeSpec(TEMPLATE, {"command": "sleep 30"})
+
+    def gone():
+        return [judge.poll() is not None for judge in judges] == [True]
+
     try:
-        _run_and_cancel(LocalExecutor(root=tmp_path), spec, starting.is_set)
-        assert [judge.poll() is not None for judge in judges] == [True]
+        _run_and_cancel(LocalExecutor(tmp_path), spec, starting.is_set, gone)
         assert ran == []
     finally:
         for judge in judges:
