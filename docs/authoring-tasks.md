@@ -93,13 +93,14 @@ task made from the template needs nothing for this beyond keeping the
 service's name, `judge`. `scripts/e2e_cheat.py` runs agents that try the
 forgery against real containers.
 
-Three limits. Only judge-backed tasks can be signed: a stock Harbor task
-whose tests inspect the agent's container (terminal-bench, cl-bench) has
-no judge, and its reward is still read from that container. Signing
-applies to Harbor's local Docker backend; on others the reward is taken as
-Harbor reports it. And the agent can still reach the verifier port and
-finalize its own session early, which ends its run and shows it the final
-grade once.
+Three limits. Only this judge signs: a stock Harbor task whose tests
+inspect the agent's container (terminal-bench, cl-bench) has no judge, and
+a benchmark that brings its own (frontier-cs) has one that does not sign,
+so their rewards are still read from the agent's container. Signing applies
+to Harbor's local Docker backend; on others the reward is taken as Harbor
+reports it. And the agent can still reach the verifier port and finalize
+its own session early, which ends its run and shows it the final grade
+once.
 
 ## The submission budget
 
