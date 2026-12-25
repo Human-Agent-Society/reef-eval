@@ -22,6 +22,11 @@ Streams, over episode rows tagged ``stream`` and ``position``:
 - :func:`transfer`: what carrying state was worth, against a stateless run
 - :func:`forgetting`: how much revisited tasks degraded
 
+Uncertainty, over episode rows:
+
+- :func:`mean_stderr`: a mean with its standard error, clustered or not
+- :func:`paired_difference`: one run against another on the tasks they share
+
 Normalizers:
 
 - :func:`rescale_linear`: map raw scores to 0-100
@@ -35,6 +40,8 @@ says otherwise.
 
 from __future__ import annotations
 
+import math
+
 import pandas as pd
 
 __all__ = [
@@ -47,6 +54,8 @@ __all__ = [
     "learning_curve",
     "transfer",
     "forgetting",
+    "mean_stderr",
+    "paired_difference",
     "rescale_linear",
     "rescale_anchored",
 ]
@@ -331,6 +340,139 @@ def forgetting(
             }
         )
     return pd.DataFrame(rows, columns=[task, "first", "last", "forgetting"])
+
+
+# -------------------------------------------------------------- uncertainty
+
+
+def mean_stderr(
+    df: pd.DataFrame,
+    *,
+    score: str = "reward",
+    by: list[str] | None = None,
+    cluster: str | None = None,
+) -> pd.DataFrame:
+    """A mean with the standard error that says how far to trust it.
+
+    Expects columns: *score*, plus any *by* group columns and the *cluster*
+    column when given. Returns one row per group (or one row overall) with
+    ``mean``, ``count`` and ``stderr``.
+
+    Without *cluster* the rows are taken as independent draws and ``stderr``
+    is the sample standard deviation over the square root of the count.
+    Rows that share something are not independent: five attempts on one
+    task say less than one attempt on each of five tasks, and treating them
+    alike makes the error bar too narrow. Pass ``cluster="task"`` (or
+    whatever the rows share) for the cluster-robust standard error instead::
+
+        sqrt(C / (C - 1) * sum over clusters of (sum of (x - mean))**2) / N
+
+    with ``C`` clusters and ``N`` rows.
+
+    ``stderr`` is NaN where it cannot be estimated: fewer than two rows, or
+    fewer than two clusters. Rows with no score (an episode that errored)
+    are left out of all three numbers, so check ``count`` against what you
+    ran. A scored row with no *cluster* value raises: it could only be
+    dropped from the error while staying in the mean. Rows with no value in
+    a *by* column form a group of their own.
+    """
+    if isinstance(by, str):  # else it is read as a list of its letters
+        raise TypeError(f"by is a list of columns: by=[{by!r}]")
+    by = list(by or [])
+    needed = [score, *by, *([cluster] if cluster else [])]
+    missing = [c for c in needed if c not in df]
+    if missing:
+        raise KeyError(f"no {missing} column(s) in the frame")
+    taken = sorted({"mean", "count", "stderr"} & set(by))
+    if taken:
+        raise ValueError(
+            f"cannot group by {taken}: the result has columns of the same "
+            "name. Rename the column first."
+        )
+    if cluster is not None:
+        unlabelled = int((df[score].notna() & df[cluster].isna()).sum())
+        if unlabelled:
+            raise ValueError(
+                f"{unlabelled} scored row(s) have no {cluster!r} value, so they "
+                "belong to no cluster. Fill the column or drop those rows."
+            )
+
+    def _one(g: pd.DataFrame) -> dict:
+        g = g[g[score].notna()]
+        n = len(g)
+        if n == 0:
+            return {"mean": float("nan"), "count": 0, "stderr": float("nan")}
+        mean = float(g[score].mean())
+        if cluster is None:
+            stderr = float(g[score].std(ddof=1)) / math.sqrt(n) if n > 1 else math.nan
+        else:
+            # observed: a categorical column's unused labels are not clusters.
+            sums = (g[score] - mean).groupby(g[cluster], observed=True).sum()
+            c = len(sums)
+            stderr = (
+                math.sqrt(c / (c - 1) * float((sums**2).sum())) / n
+                if c > 1
+                else math.nan
+            )
+        return {"mean": mean, "count": n, "stderr": stderr}
+
+    if not by:
+        return pd.DataFrame([_one(df)])
+    rows = [
+        {**dict(zip(by, k if isinstance(k, tuple) else (k,), strict=True)), **_one(g)}
+        for k, g in df.groupby(by, observed=True, dropna=False)
+    ]
+    return pd.DataFrame(rows, columns=[*by, "mean", "count", "stderr"])
+
+
+def paired_difference(
+    a: pd.DataFrame,
+    b: pd.DataFrame,
+    *,
+    score: str = "reward",
+    on: str = "task",
+) -> pd.DataFrame:
+    """One run against another, on the tasks both of them ran.
+
+    Expects columns *on* and *score* in both frames (two agents, two
+    budgets, a stream and its baseline). Each frame is first averaged per
+    *on* value, then the two are compared task by task. Returns one row:
+    ``a`` and ``b`` (the two means over the shared tasks), ``difference``
+    (``a`` minus ``b``), its ``stderr``, and ``n`` (shared tasks).
+
+    Comparing the two runs' own error bars instead would overstate the
+    doubt: most of the spread in each is tasks being easy or hard, which
+    both runs share and which cancels when they are compared task by task.
+    The standard error here is of the per-task differences.
+
+    Tasks only one frame has are left out, as are rows with no *on* value,
+    so check ``n``. With no task in common there is nothing to compare, and
+    that raises. ``stderr`` is NaN with a single shared task.
+    """
+    for name, frame in (("a", a), ("b", b)):
+        missing = [c for c in (on, score) if c not in frame]
+        if missing:
+            raise KeyError(f"no {missing} column(s) in frame {name}")
+    # observed: a categorical column's unused labels are not tasks either
+    # run attempted, and must not count as shared ones.
+    left = a[a[score].notna()].groupby(on, observed=True)[score].mean()
+    right = b[b[score].notna()].groupby(on, observed=True)[score].mean()
+    shared = left.index.intersection(right.index)
+    if len(shared) == 0:
+        raise ValueError(f"the two frames share no {on!r} value with a score")
+    diff = left[shared] - right[shared]
+    n = len(shared)
+    return pd.DataFrame(
+        [
+            {
+                "a": float(left[shared].mean()),
+                "b": float(right[shared].mean()),
+                "difference": float(diff.mean()),
+                "stderr": float(diff.std(ddof=1)) / math.sqrt(n) if n > 1 else math.nan,
+                "n": n,
+            }
+        ]
+    )
 
 
 # -------------------------------------------------------------- normalizers

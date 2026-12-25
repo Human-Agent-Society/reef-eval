@@ -66,6 +66,22 @@ At the end the verifier calls `GET /final`, the judge freezes the best
 submission by session score, runs `final.py` on it if present, and locks
 the session, so the agent never observes the final evaluation.
 
+The judge is one container for the whole episode, so it grades every
+submission with whatever the earlier ones left in it. A `score.py` that
+only reads the submitted file has nothing to leave. One that **runs**
+submitted code has to keep each run from reaching the next, or submission
+1 can park data that submission 2 fetches back for free. That means no
+network (the agent's own container is on the judge's network, and makes
+as good a hiding place as `/tmp`), no kernel IPC, another user, and that
+user's processes and files cleared away before the next run, by something
+those processes cannot kill first. If the clearing fails, score 0. The run
+also has to end if the judge is killed while waiting for it, which is what
+cancelling a `--local` run does.
+`string-compression/environment/score.py` shows the pattern, and
+`tests/test_judge_hardening.py` holds the cheats it stops. The judge
+keeps the uploaded payloads and its token in a directory only its own
+user can read, for the same reason.
+
 ## The submission budget
 
 `judge_config.json` sets the cap. With a public metric and cheap scoring

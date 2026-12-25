@@ -186,7 +186,14 @@ anything between runs.
 A recorded failure counts as recorded. An episode whose trial raised
 stores a row carrying an `error` tag, and a later call skips it like any
 other row. A crash that killed the process mid-episode stores nothing,
-so that episode runs again from the start.
+so that episode runs again from the start. The same goes for an episode
+that could not start because of this machine's setup (a task whose
+`docker-compose.yaml` needs a variable nothing sets): it raises, stores
+nothing, and runs once the setup is fixed.
+
+In a batch (`lab.run_many`, or `reef-eval run` over several tasks) an
+episode that raises does not stop the others. They finish and are stored,
+then the first failure is raised, so the re-run repeats only what failed.
 
 To run something again instead of resuming it:
 
@@ -195,7 +202,7 @@ To run something again instead of resuming it:
 | another attempt beside the first | vary a tag: `--tag attempt=2`, or `tags={"attempt": 2}` |
 | an empty table | a new lab directory: `--lab runs/exp2` |
 | the same tasks from empty memory | a new stream name: `--name wk2` |
-| one episode again, in place | `lab.store.delete_prefix(key)` (the key is the `key` column of `lab.df()`), which drops the episode row and its trace rows |
+| one episode again, in place | `lab.store.delete_episode(key)` (the key is the `key` column of `lab.df()`), which drops that episode's row and its trace rows, and no other episode's |
 
 Resume is episode-granular: a half-finished episode starts over, because
 a run stitched from checkpoints is not comparable to a clean budget.
