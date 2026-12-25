@@ -77,7 +77,9 @@ submitted code has to keep each run from reaching the next, or submission
 network (the agent's own container is on the judge's network, and makes
 as good a hiding place as `/tmp`), no kernel IPC, another user, and that
 user's processes and files cleared away before the next run, by something
-those processes cannot kill first. If the clearing fails, score 0.
+those processes cannot kill first. If the clearing fails, score 0. The run
+also has to end if the judge is killed while waiting for it, which is what
+cancelling a `--local` run does.
 `string-compression/environment/score.py` shows the pattern, and
 `tests/test_judge_hardening.py` holds the cheats it stops. The judge
 keeps the uploaded payloads and its token in a directory only its own
