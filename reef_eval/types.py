@@ -65,6 +65,11 @@ class EpisodeResult:
     time budget ends with the container being killed, so it is recorded as a
     fact rather than as ``error``.
 
+    ``error_type`` names the kind of failure when the executor knows it
+    (for Harbor, the exception class the trial recorded, such as
+    ``EnvironmentStartTimeoutError``), so failures can be counted and
+    filtered by kind instead of by reading messages.
+
     ``usage`` is what the episode actually spent, the measured side of a
     budget: ``n_input_tokens``, ``n_output_tokens``, ``n_cache_tokens``
     (the counts the agent adapter reads off the harness's own accounting),
@@ -79,6 +84,7 @@ class EpisodeResult:
     error: str | None = None
     usage: Usage = field(default_factory=dict)
     agent_exit_code: int | None = None
+    error_type: str | None = None
 
 
 @dataclass(frozen=True)
