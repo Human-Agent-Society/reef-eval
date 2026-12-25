@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -57,8 +58,8 @@ def _judge_dir(tmp_path: Path, score_py: str, config: dict | None = None) -> Pat
     return judge_dir
 
 
-def _post(url: str, body: bytes, headers: dict | None = None) -> tuple[int, dict]:
-    req = urllib.request.Request(f"{url}/submit", data=body, headers=headers or {})
+def _post(url: str, body: bytes, path: str = "/submit") -> tuple[int, dict]:
+    req = urllib.request.Request(f"{url}{path}", data=body)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read())
@@ -118,6 +119,47 @@ def test_an_upload_must_declare_its_length(tmp_path):
             conn.endheaders()
             assert conn.getresponse().status == 411
             conn.close()
+        with urllib.request.urlopen(f"{url}/status", timeout=10) as resp:
+            assert json.loads(resp.read())["used"] == 0
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_a_refused_upload_says_why_however_large_it_is(tmp_path):
+    """Refusing without reading the body reset the connection while the client
+    was still sending: past a few MiB it saw a broken pipe, not the reason."""
+    score = (TEMPLATE / "environment" / "score.py").read_text()
+    judge_dir = _judge_dir(tmp_path, score, {"max_submission_bytes": 64})
+    proc, url, _ = _start_judge(judge_dir, tmp_path / "data", tmp_path / "judge.log")
+    try:
+        large = b"x" * (32 * 1024 * 1024)
+        assert _post(url, large)[0] == 413
+        assert _post(url, large, path="/sumbit")[0] == 404
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_an_upload_cut_short_is_not_a_submission(tmp_path):
+    """A client that dies halfway through used to spend one submission of the
+    budget on a truncated file."""
+    import http.client
+    import socket
+    from urllib.parse import urlparse
+
+    score = (TEMPLATE / "environment" / "score.py").read_text()
+    proc, url, _ = _start_judge(
+        _judge_dir(tmp_path, score), tmp_path / "data", tmp_path / "judge.log"
+    )
+    try:
+        conn = http.client.HTTPConnection(urlparse(url).netloc, timeout=10)
+        conn.putrequest("POST", "/submit")
+        conn.putheader("Content-Length", "100")
+        conn.endheaders(b'{"x": 0.5}')
+        conn.sock.shutdown(socket.SHUT_WR)
+        assert conn.getresponse().status == 400
+        conn.close()
         with urllib.request.urlopen(f"{url}/status", timeout=10) as resp:
             assert json.loads(resp.read())["used"] == 0
     finally:
@@ -300,6 +342,81 @@ def test_a_submission_cannot_leave_a_process_behind(compression_judge):
         assert not Path(stash).exists()
     finally:
         Path(stash).unlink(missing_ok=True)
+
+
+@needs_root
+def test_a_process_left_behind_cannot_kill_the_cleanup(compression_judge):
+    """The leftover child waits for the decompressor to exit, then kills
+    everything it may signal, over and over. When the cleanup ran as the
+    sandbox user it died too, and the next submission scored 133."""
+    judge, _ = compression_judge
+    stash = f"/tmp/.reef-eval-test-killer-{os.getpid()}"
+    killer = (
+        "import os, signal, time\n"
+        "r, w = os.pipe()\n"
+        "if os.fork() == 0:\n"
+        "    os.close(w)\n"
+        "    os.setsid()\n"
+        "    if os.fork() == 0:\n"
+        "        os.read(r, 1)\n"  # returns once the decompressor has exited
+        "        end = time.time() + 1\n"
+        "        while time.time() < end:\n"
+        "            try:\n"
+        "                os.kill(-1, signal.SIGKILL)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        f"        open({stash!r}, 'w').write(PAYLOAD)\n"
+        "    os._exit(0)\n"
+        "os.close(r)\n"
+    )
+    try:
+        _submit(judge, killer + ECHO, CORPUS)
+        time.sleep(1.5)
+        assert not Path(stash).exists()
+        cheat = _submit(
+            judge, f"import sys\nsys.stdout.write(open({stash!r}).read())\n"
+        )
+        assert cheat["score"] == 0.0, cheat
+    finally:
+        Path(stash).unlink(missing_ok=True)
+
+
+@needs_root
+def test_a_tree_too_deep_to_walk_by_path_is_deleted(compression_judge):
+    """Its bottom is past the longest path the system accepts, and past
+    Python's recursion limit."""
+    judge, _ = compression_judge
+    top = Path(f"/tmp/.reef-eval-test-deep-{os.getpid()}")
+    try:
+        parked = _submit(
+            judge,
+            f"import os\nos.mkdir({str(top)!r})\nos.chdir({str(top)!r})\n"
+            "for _ in range(20000):\n"
+            "    os.mkdir('d')\n"
+            "    os.chdir('d')\n"
+            "open('stash', 'w').write(PAYLOAD)\n" + ECHO,
+            CORPUS,
+        )
+        assert 0.9 < parked["score"] < 1.0, parked
+        assert not top.exists()
+    finally:
+        subprocess.run(["find", str(top), "-delete"], capture_output=True)
+
+
+@needs_root
+@pytest.mark.parametrize("step", ["kill", "delete"])
+def test_a_cleanup_that_fails_scores_nothing(compression_judge, monkeypatch, step):
+    """A submission must not run next to what the last one may have left."""
+    judge, _ = compression_judge
+    if step == "kill":
+        monkeypatch.setitem(
+            judge.score.__globals__, "_KILLER", "raise SystemExit('no')"
+        )
+    else:
+        monkeypatch.setenv("PATH", "/nonexistent")  # no ``find`` there
+    result = _submit(judge, ECHO, CORPUS)
+    assert result["score"] == 0.0
+    assert "sandbox not cleared" in result["reason"]
 
 
 @needs_linux
