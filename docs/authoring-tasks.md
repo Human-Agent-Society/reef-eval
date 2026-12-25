@@ -73,7 +73,8 @@ submitted code has to keep each run from reaching the next, or submission
 1 can park data that submission 2 fetches back for free. That means no
 network (the agent's own container is on the judge's network, and makes
 as good a hiding place as `/tmp`), no kernel IPC, another user, and that
-user's files and processes cleaned up afterwards.
+user's processes and files cleared away before the next run, by something
+those processes cannot kill first. If the clearing fails, score 0.
 `string-compression/environment/score.py` shows the pattern, and
 `tests/test_judge_hardening.py` holds the cheats it stops. The judge
 keeps the uploaded payloads and its token in a directory only its own

@@ -376,6 +376,8 @@ def mean_stderr(
     dropped from the error while staying in the mean. Rows with no value in
     a *by* column form a group of their own.
     """
+    if isinstance(by, str):  # else it is read as a list of its letters
+        raise TypeError(f"by is a list of columns: by=[{by!r}]")
     by = list(by or [])
     needed = [score, *by, *([cluster] if cluster else [])]
     missing = [c for c in needed if c not in df]
@@ -444,9 +446,8 @@ def paired_difference(
     The standard error here is of the per-task differences.
 
     Tasks only one frame has are left out, as are rows with no *on* value,
-    so check ``n``. With no task in
-    common there is nothing to compare, and that raises. ``stderr`` is NaN
-    with a single shared task.
+    so check ``n``. With no task in common there is nothing to compare, and
+    that raises. ``stderr`` is NaN with a single shared task.
     """
     for name, frame in (("a", a), ("b", b)):
         missing = [c for c in (on, score) if c not in frame]

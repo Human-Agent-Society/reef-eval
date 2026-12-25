@@ -5,9 +5,10 @@ on:
     branches: [main]
   pull_request:
 
-# A newer push to the same branch makes the older run's answer moot.
+# A newer push to a pull request makes the older run's answer moot. Pushes to
+# main each keep their own run: which commit broke it is the question there.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -29,6 +30,14 @@ jobs:
         run: uv run mypy
       - name: Test (core; harbor-dependent tests skip)
         run: uv run pytest tests/ -q
+      # The string-compression sandbox needs root to switch users, so every
+      # cheat against it skips above. Here they run as root, in the image
+      # the judge itself runs in.
+      - name: Test (the judge's sandbox, as root in the judge's image)
+        run: |
+          docker run --rm -v "$PWD:/src:ro" python:3.12-slim sh -c \
+            'cp -r /src /repo && cd /repo && pip install -q -e ".[dev]" &&
+             python -m pytest tests/test_judge_hardening.py -q -rs'
       - name: Examples run offline
         run: |
           uv run python examples/quickstart.py
