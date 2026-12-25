@@ -203,7 +203,7 @@ def test_which_episodes_come_back_signed(tmp_path):
 
 
 @pytest.mark.parametrize("missing", ["the service", "a judge that signs"])
-def test_a_task_whose_judge_cannot_sign_is_left_alone(tmp_path, missing):
+def test_a_task_whose_judge_cannot_sign_is_left_alone(tmp_path, missing, caplog):
     """Adding a key to a service the task does not have would stop Compose,
     and a judge from before signing would have its honest result refused."""
     environment = tmp_path / "environment"
@@ -215,6 +215,25 @@ def test_a_task_whose_judge_cannot_sign_is_left_alone(tmp_path, missing):
     else:
         (environment / "judge_server.py").write_text("print('an older judge')")
     assert not signing.is_signed_task(tmp_path)
+    # Signing going quietly off is how a forgery would get back in.
+    assert ("no Compose service" in caplog.text) == (missing == "the service")
+
+
+@pytest.mark.parametrize(
+    "compose",
+    [
+        'services:\n  main: {}\n  "judge":\n    image: j\n',
+        "services:\n  main: {}\n  judge: &base\n    image: j\n",
+        "services: {main: {}, judge: {image: j}}\n",
+        "x-j: &j {image: j}\nservices:\n  main: {}\n  judge: *j\n",
+    ],
+    ids=["quoted", "anchor", "flow style", "alias"],
+)
+def test_however_the_judge_service_is_written_it_signs(tmp_path, compose):
+    environment = tmp_path / "environment"
+    shutil.copytree(TEMPLATE / "environment", environment)
+    (environment / "docker-compose.yaml").write_text(compose)
+    assert signing.is_signed_task(tmp_path)
 
 
 async def test_each_episode_gets_its_own_key_and_its_own_compose_file(

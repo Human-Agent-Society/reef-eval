@@ -20,7 +20,7 @@ import contextlib
 import hashlib
 import hmac
 import json
-import re
+import logging
 import secrets
 import tempfile
 from collections.abc import Iterator
@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 
 from reef_eval.trialfiles import UnreadableFile, read_regular_file
+
+logger = logging.getLogger("reef-eval")
 
 KEY_VARIABLE = "JUDGE_SIGNING_KEY"
 """The environment variable the judge (``judge_server.py``) takes its key from."""
@@ -74,14 +76,28 @@ def sign(result: dict[str, Any], key: str) -> str:
 def is_signed_task(task_dir: Path) -> bool:
     """Whether the task's judge signs its result when given a key, so that an
     unsigned result from it is a refusal and not merely an older task."""
+    import yaml  # Harbor's dependency, and only its executor asks
+
     environment = task_dir / "environment"
     try:
         judge = (environment / "judge_server.py").read_text()
         compose = (environment / "docker-compose.yaml").read_text()
     except OSError:
         return False
-    has_service = re.search(r"^ +judge:\s*(#.*)?$", compose, re.MULTILINE)
-    return KEY_VARIABLE in judge and has_service is not None
+    if KEY_VARIABLE not in judge:
+        return False
+    try:
+        named = "judge" in yaml.safe_load(compose)["services"]
+    except (yaml.YAMLError, KeyError, TypeError):
+        named = False
+    if not named:
+        logger.warning(
+            "%s has a judge that can sign its result, but no Compose service "
+            "named 'judge' to give the key to, so its reward is taken as the "
+            "agent's container reports it",
+            task_dir,
+        )
+    return named
 
 
 def read_final(verifier_dir: Path, key: str) -> dict[str, Any]:
