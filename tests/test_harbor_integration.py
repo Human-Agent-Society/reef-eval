@@ -89,7 +89,7 @@ def test_unset_compose_variables_are_caught_before_the_run(tmp_path):
     """A task whose compose needs a variable nobody sets would run to a score
     of 0 that looks like the agent's fault: Compose reads an unset variable as
     an empty string, so the mount silently points elsewhere."""
-    from reef_eval.executors import _unset_compose_vars
+    from reef_eval.executors.harbor import _unset_compose_vars
 
     environment = tmp_path / "environment"
     environment.mkdir()
@@ -115,7 +115,7 @@ def test_unset_compose_variables_are_caught_before_the_run(tmp_path):
 def test_an_escaped_dollar_is_not_a_compose_variable(tmp_path):
     """Compose reads "$$" as a literal "$": "$${CATALINA_HOME}" reaches the
     container as text, while "$$${DATA_PATH}" still needs DATA_PATH."""
-    from reef_eval.executors import _unset_compose_vars
+    from reef_eval.executors.harbor import _unset_compose_vars
 
     environment = tmp_path / "environment"
     environment.mkdir()
@@ -132,7 +132,7 @@ def test_an_escaped_dollar_is_not_a_compose_variable(tmp_path):
 def test_a_compose_default_is_not_a_missing_variable(tmp_path):
     """Compose fills "${NAME:-x}", "${NAME-x}", "${NAME:+x}" and "${NAME+x}"
     when NAME is unset. It fails on "${NAME:?err}" and "${NAME?err}"."""
-    from reef_eval.executors import _unset_compose_vars
+    from reef_eval.executors.harbor import _unset_compose_vars
 
     environment = tmp_path / "environment"
     environment.mkdir()
@@ -151,7 +151,27 @@ def test_a_compose_default_is_not_a_missing_variable(tmp_path):
 
 
 def test_self_contained_tasks_need_nothing_set():
-    from reef_eval.executors import _unset_compose_vars
+    from reef_eval.executors.harbor import _unset_compose_vars
 
     root = Path(__file__).parent.parent / "tasks"
     assert _unset_compose_vars(root / "_template") == []
+
+
+async def test_an_unset_compose_variable_raises_and_stores_nothing(tmp_path):
+    """The fix is to set the variable and run again, so the refusal must not
+    become a stored row: a row would be skipped by that second run."""
+    from reef_eval import Lab
+    from reef_eval.executors import HarborExecutor, SetupError
+
+    task = tmp_path / "task"
+    (task / "environment").mkdir(parents=True)
+    (task / "environment" / "docker-compose.yaml").write_text(
+        "services:\n  main:\n    volumes:\n      - ${REEF_TEST_UNSET_PATH}/x:/x:ro\n"
+    )
+    lab = Lab(tmp_path / "lab", executor=HarborExecutor(tmp_path / "trials"))
+
+    with mock.patch.dict(os.environ):
+        os.environ.pop("REEF_TEST_UNSET_PATH", None)
+        with pytest.raises(SetupError, match="REEF_TEST_UNSET_PATH"):
+            await lab.run(str(task), {"name": "oracle"})
+    assert lab.df().empty

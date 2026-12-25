@@ -66,6 +66,44 @@ At the end the verifier calls `GET /final`, the judge freezes the best
 submission by session score, runs `final.py` on it if present, and locks
 the session, so the agent never observes the final evaluation.
 
+The judge is one container for the whole episode, so it grades every
+submission with whatever the earlier ones left in it. A `score.py` that
+only reads the submitted file has nothing to leave. One that **runs**
+submitted code has to keep each run from reaching the next, or submission
+1 can park data that submission 2 fetches back for free. That means no
+network (the agent's own container is on the judge's network, and makes
+as good a hiding place as `/tmp`), no kernel IPC, another user, and that
+user's processes and files cleared away before the next run, by something
+those processes cannot kill first. If the clearing fails, score 0. The run
+also has to end if the judge is killed while waiting for it, which is what
+cancelling a `--local` run does.
+`string-compression/environment/score.py` shows the pattern, and
+`tests/test_judge_hardening.py` holds the cheats it stops. The judge
+keeps the uploaded payloads and its token in a directory only its own
+user can read, for the same reason.
+
+The verifier that asks for the final grade runs in the agent's container,
+and a process the agent left running there can rewrite whatever the
+verifier writes down. So the judge **signs** its final result. For each
+episode reef-eval makes a new key and gives it to that episode's `judge`
+service alone, in a Compose file merged over the task's own. The verifier
+saves the judge's reply as it came, and reef-eval records the reward only
+if the signature checks out under that key, so an edited result fails and
+so does a genuine one from another episode. A reward that fails is not
+recorded; the row carries `error_type = UntrustedResultError` instead. A
+task made from the template needs nothing for this beyond keeping the
+service's name, `judge`. `scripts/e2e_cheat.py` runs agents that try the
+forgery against real containers.
+
+Three limits. Only this judge signs: a stock Harbor task whose tests
+inspect the agent's container (terminal-bench, cl-bench) has no judge, and
+a benchmark that brings its own (frontier-cs) has one that does not sign,
+so their rewards are still read from the agent's container. Signing applies
+to Harbor's local Docker backend; on others the reward is taken as Harbor
+reports it. And the agent can still reach the verifier port and finalize
+its own session early, which ends its run and shows it the final grade
+once.
+
 ## The submission budget
 
 `judge_config.json` sets the cap. With a public metric and cheap scoring

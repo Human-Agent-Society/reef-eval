@@ -24,10 +24,12 @@ import asyncio
 import json
 import logging
 import sys
+from collections.abc import Coroutine
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from reef_eval.targets import find_tasks_root as _find_tasks_root
+from reef_eval.targets import short_name as _short_name
 from reef_eval.targets import tasks_under as _tasks_under
 
 if TYPE_CHECKING:
@@ -111,7 +113,7 @@ def _stream_name(name: str | None, targets: list[str]) -> str:
     name but different tasks or setups still keep separate state.
     """
     if name is None:
-        first = targets[0].rstrip("/").split("/")[-1]
+        first = _short_name(targets[0])
         extra = len(targets) - 1
         return f"{first}+{extra}more" if extra else first
     if not name.strip():
@@ -156,7 +158,7 @@ def _report_rows(rows: list[Row], lab: str, position: bool = False) -> int:
         ok = row.rewards.get("reward") is not None and not error
         failures += not ok
         where = f"[{row.tags.get('position'):>3}] " if position else ""
-        name = row.task.rstrip("/").split("/")[-1]
+        name = _short_name(row.task)
         print(
             f"  {'OK ' if ok else 'ERR'} {where}{name}: "
             f"{row.rewards or error}{_exit_note(row)}"
@@ -204,7 +206,26 @@ def _make_lab(args: argparse.Namespace) -> Lab:
         executor = LocalExecutor()
     else:
         executor = None  # the default HarborExecutor (containers)
-    return Lab(args.lab, executor=executor, concurrency=args.concurrent)
+    return Lab(
+        args.lab,
+        executor=executor,
+        concurrency=args.concurrent,
+        retry_errors=getattr(args, "retry_errors", False),
+    )
+
+
+def _run_or_exit(episodes: Coroutine[Any, Any, list[Row]]) -> list[Row]:
+    """Run the episodes; a setup problem ends the process with its message.
+
+    Episodes that finished are already stored, so the same command picks up
+    from there once the setup is fixed.
+    """
+    from reef_eval.executors import SetupError
+
+    try:
+        return asyncio.run(episodes)
+    except SetupError as error:
+        raise SystemExit(f"error: {error}") from error
 
 
 # ------------------------------------------------------------------ commands
@@ -296,7 +317,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"running {len(targets)} task(s) x {args.attempts} attempt(s) "
         f"as agent '{args.agent}' -> {args.lab}"
     )
-    return _report_rows(asyncio.run(_run()), args.lab)
+    return _report_rows(_run_or_exit(_run()), args.lab)
 
 
 def cmd_stream(args: argparse.Namespace) -> int:
@@ -327,7 +348,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
         f"agent '{args.agent}', state carried between episodes -> {args.lab}"
     )
     print(f"state: {stream.state_root(lab, agent, tags=tags, budget=budget)}")
-    rows = asyncio.run(stream.run(lab, agent, tags=tags, budget=budget))
+    rows = _run_or_exit(stream.run(lab, agent, tags=tags, budget=budget))
     return _report_rows(rows, args.lab, position=True)
 
 
@@ -456,6 +477,13 @@ def main(argv: list[str] | None = None) -> int:
     add_shared_flags(p_run)
     p_run.add_argument("--attempts", "-n", type=int, default=1)
     p_run.add_argument("--concurrent", type=int, default=4)
+    p_run.add_argument(
+        "--retry-errors",
+        action="store_true",
+        help="run again any episode whose stored row has an error and no "
+        "reward (a failed build, a judge that never started); by default a "
+        "recorded failure is skipped like any other result",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_stream = sub.add_parser(
