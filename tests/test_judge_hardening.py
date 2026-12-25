@@ -5,10 +5,12 @@ score needs a test that actually cheats and fails. The cheats here go
 through the real judge and the real grader.
 """
 
+import contextlib
 import importlib.util
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -614,6 +616,57 @@ def test_a_decompressor_cannot_fill_the_disk_with_output(compression_judge):
     result = _submit(judge, flood)
     assert time.monotonic() - started < 10
     assert result["score"] == 0.0
+
+
+@needs_linux
+def test_a_judge_killed_while_scoring_takes_the_decompressor_with_it(
+    compression_judge,
+):
+    """A cancelled local run kills its judge. The time limit and the cleanup
+    are the judge's, so an endless decompressor used to run on for good."""
+    _, root = compression_judge
+    pid_file = Path(f"/tmp/.reef-eval-test-orphan-{os.getpid()}")
+    endless = (
+        f"import os\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()) + ' ')\n"
+        "while True:\n    pass\n"
+    )
+    proc, url, _ = _start_judge(root / "judge", root / "data2", root / "judge.log")
+
+    def submit():
+        with contextlib.suppress(OSError):  # the judge dies before it answers
+            _post(url, json.dumps({"decompressor": endless, "payload": ""}).encode())
+
+    submitting = threading.Thread(target=submit)
+    submitting.start()
+    try:
+        _wait_until(lambda: pid_file.exists() and pid_file.read_text().endswith(" "))
+        decompressor = int(pid_file.read_text())
+        assert _is_running(decompressor)
+        proc.kill()
+        _wait_until(lambda: not _is_running(decompressor))
+    finally:
+        proc.kill()
+        proc.wait()
+        submitting.join()
+        if pid_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            pid_file.unlink()
+
+
+def _wait_until(done, seconds: float = 8) -> None:
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, "it did not happen in time"
+        time.sleep(0.05)
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rpartition(")")[2].split()[0] not in "ZX"
 
 
 def test_a_decompressor_that_fails_is_told_why(compression_judge):
