@@ -20,13 +20,14 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any
-
-import pandas as pd
+from typing import TYPE_CHECKING, Any
 
 from reef_eval.budget import Budget
 from reef_eval.executors import Executor, HarborExecutor
 from reef_eval.types import EpisodeSpec, Row, Tags
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger("reef-eval")
 
@@ -127,27 +128,23 @@ class Lab:
 
         try:
             async with self._semaphore:
-                # A retried episode may have left trace rows behind; clear them so
-                # the trace is never double-recorded.
-                self.store.delete_prefix(f"{key}#")
                 logger.info("run %s", key)
                 result = await self.executor.execute(spec)
 
-            for i, point in enumerate(result.trace):
-                self.store.put(
-                    Row(
-                        key=f"{key}#t{i}",
-                        kind="trace",
-                        task=task,
-                        # The log's own fields go first: the episode's tags
-                        # and t identify the row and must not be shadowed by
-                        # whatever a task recorded alongside a submission.
-                        tags={**point.data, **tags, "t": point.t},
-                        rewards={"score": point.score},
-                        uri=result.uri,
-                    )
+            trace_rows = [
+                Row(
+                    key=f"{key}#t{i}",
+                    kind="trace",
+                    task=task,
+                    # The log's own fields go first: the episode's tags
+                    # and t identify the row and must not be shadowed by
+                    # whatever a task recorded alongside a submission.
+                    tags={**point.data, **tags, "t": point.t},
+                    rewards={"score": point.score},
+                    uri=result.uri,
                 )
-
+                for i, point in enumerate(result.trace)
+            ]
             used = {f"used_{k}": v for k, v in result.usage.items()}
             row = Row(
                 key=key,
@@ -166,7 +163,11 @@ class Lab:
                 rewards=dict(result.rewards),
                 uri=result.uri,
             )
-            self.store.put(row)
+            # One transaction for the whole episode: the trace and the episode
+            # row land together or not at all. Trace rows a crashed run left
+            # behind (stores written before this was atomic) are cleared in
+            # the same step, so the trace is never double-recorded.
+            self.store.put_many([*trace_rows, row], clear_prefix=f"{key}#")
             logger.info("done %s: %s", key, row.rewards or result.error or "no reward")
             in_flight.set_result(row)
             return row
