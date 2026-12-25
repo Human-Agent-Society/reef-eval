@@ -1,12 +1,17 @@
 """LocalExecutor: the task's real judge as a local process, no containers."""
 
+import asyncio
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
 
 from reef_eval import Lab, LocalExecutor
-from reef_eval.executors import _free_ports
+from reef_eval.executors import _free_ports, _start_judge
 from reef_eval.types import EpisodeSpec
 
 TEMPLATE = str(Path(__file__).parent.parent / "tasks" / "_template")
@@ -99,8 +104,6 @@ def test_ports_handed_out_together_are_distinct():
 async def test_the_deadline_stops_everything_the_command_started(tmp_path):
     """A subshell or a pipeline leaves the shell with children. Killing only the
     shell at the deadline would let them run on past the budget."""
-    import time
-
     marker = tmp_path / "survived"
     lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
     row = await lab.run(
@@ -116,8 +119,6 @@ async def test_the_deadline_stops_everything_the_command_started(tmp_path):
 
 
 async def test_a_background_worker_does_not_outlive_the_command(tmp_path):
-    import time
-
     marker = tmp_path / "survived"
     lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
     await lab.run(
@@ -145,8 +146,6 @@ async def test_a_failing_command_reports_its_exit_code_and_stderr(tmp_path):
 async def test_a_process_that_left_the_group_cannot_hold_the_run_open(tmp_path):
     """A child in its own session survives the group kill. It must not also
     stall grading by holding the command's output open."""
-    import time
-
     lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
     started = time.monotonic()
     row = await lab.run(
@@ -161,8 +160,6 @@ async def test_a_process_that_left_the_group_cannot_hold_the_run_open(tmp_path):
 
 
 async def test_a_command_that_exits_is_not_kept_waiting_by_its_children(tmp_path):
-    import time
-
     lab = Lab(tmp_path / "lab", executor=LocalExecutor(root=tmp_path))
     started = time.monotonic()
     await lab.run(TEMPLATE, {"command": "sleep 5 &", "override_timeout_sec": 30})
@@ -185,3 +182,62 @@ async def test_output_that_is_not_utf8_does_not_cost_the_grade(tmp_path):
         {"command": "printf 'bad \\303' >&2; exit 2", "override_timeout_sec": 10},
     )
     assert "exited 2" in failed.tags["error"]
+
+
+def test_cancelling_stops_the_command_and_the_judge(tmp_path):
+    """Ctrl-C cancels the run. The command is in a process group of its own,
+    where the terminal's signal does not reach it, so without being told the
+    program waited out the rest of the budget before it could exit."""
+    started = tmp_path / "started"
+    spec = EpisodeSpec(
+        TEMPLATE,
+        {
+            "command": f"echo $JUDGE_URL > {started}.tmp && mv {started}.tmp {started}"
+            " && sleep 30",
+            "override_timeout_sec": 60,
+        },
+    )
+
+    async def run_and_cancel():
+        task = asyncio.create_task(LocalExecutor(root=tmp_path).execute(spec))
+        while not started.exists():
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    began = time.monotonic()
+    asyncio.run(run_and_cancel())  # returns once the executor's thread has
+    assert time.monotonic() - began < 15
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(started.read_text().strip() + "/health", timeout=5)
+
+
+def test_cancelling_while_the_judge_starts_leaves_no_judge(tmp_path, monkeypatch):
+    starting = threading.Event()
+    judges = []
+
+    def slow_start(*args):
+        starting.set()
+        time.sleep(0.3)
+        judges.append(_start_judge(*args)[0])
+        return judges[0], "http://127.0.0.1:9", "http://127.0.0.1:9"
+
+    monkeypatch.setattr("reef_eval.executors._start_judge", slow_start)
+
+    async def run_and_cancel():
+        spec = EpisodeSpec(TEMPLATE, {"command": "sleep 30"})
+        task = asyncio.create_task(LocalExecutor(root=tmp_path).execute(spec))
+        while not starting.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_and_cancel())
+    try:
+        assert [judge.poll() is not None for judge in judges] == [True]
+    finally:
+        for judge in judges:
+            judge.kill()
+            judge.wait()
