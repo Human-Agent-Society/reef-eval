@@ -392,8 +392,9 @@ def test_a_process_left_behind_cannot_kill_the_cleanup(compression_judge):
 @pytest.mark.parametrize("scratch", ["/tmp", "/dev/shm"])
 def test_a_tree_too_deep_to_walk_by_path_is_deleted(compression_judge, scratch):
     """Its bottom is past the longest path the system accepts, and past
-    Python's recursion limit. (Where the filesystem lets it get that deep: in
-    a container /tmp, an overlay, does not, and /dev/shm does.)"""
+    Python's recursion limit. How deep a program can still write is up to the
+    host (in a Docker container it stops sooner), so this one digs, then
+    climbs back until its write goes through."""
     judge, _ = compression_judge
     if not Path(scratch).is_dir():
         pytest.skip(f"no {scratch} here")
@@ -407,8 +408,13 @@ def test_a_tree_too_deep_to_walk_by_path_is_deleted(compression_judge, scratch):
             "        os.mkdir('d')\n"
             "        os.chdir('d')\n"
             "except OSError:\n"
-            "    os.chdir('..')\n"
-            "open('stash', 'w').write(PAYLOAD)\n" + ECHO,
+            "    pass\n"
+            "while True:\n"
+            "    try:\n"
+            "        open('stash', 'w').write(PAYLOAD)\n"
+            "        break\n"
+            "    except OSError:\n"
+            "        os.chdir('..')\n" + ECHO,
             CORPUS,
         )
         assert 0.9 < parked["score"] < 1.0, parked
