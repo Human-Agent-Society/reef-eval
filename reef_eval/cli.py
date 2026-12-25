@@ -204,7 +204,12 @@ def _make_lab(args: argparse.Namespace) -> Lab:
         executor = LocalExecutor()
     else:
         executor = None  # the default HarborExecutor (containers)
-    return Lab(args.lab, executor=executor, concurrency=args.concurrent)
+    return Lab(
+        args.lab,
+        executor=executor,
+        concurrency=args.concurrent,
+        retry_errors=getattr(args, "retry_errors", False),
+    )
 
 
 # ------------------------------------------------------------------ commands
@@ -456,6 +461,13 @@ def main(argv: list[str] | None = None) -> int:
     add_shared_flags(p_run)
     p_run.add_argument("--attempts", "-n", type=int, default=1)
     p_run.add_argument("--concurrent", type=int, default=4)
+    p_run.add_argument(
+        "--retry-errors",
+        action="store_true",
+        help="run again any episode whose stored row has an error and no "
+        "reward (a failed build, a judge that never started); by default a "
+        "recorded failure is skipped like any other result",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_stream = sub.add_parser(

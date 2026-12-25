@@ -195,6 +195,7 @@ To run something again instead of resuming it:
 | another attempt beside the first | vary a tag: `--tag attempt=2`, or `tags={"attempt": 2}` |
 | an empty table | a new lab directory: `--lab runs/exp2` |
 | the same tasks from empty memory | a new stream name: `--name wk2` |
+| the episodes that failed before anything was scored | `reef-eval run ... --retry-errors`, or `Lab(..., retry_errors=True)`: rows with an error and no reward run again, everything else is skipped as usual |
 | one episode again, in place | `lab.store.delete_episode(key)` (the key is the `key` column of `lab.df()`), which drops that episode's row and its trace rows, and no other episode's |
 
 Resume is episode-granular: a half-finished episode starts over, because
