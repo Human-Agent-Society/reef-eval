@@ -222,7 +222,8 @@ class Lab:
     def _should_retry(self, row: Row) -> bool:
         """Whether a stored row is a failure this Lab was asked to run again:
         it recorded an error, nothing was scored, and the agent is not known
-        to have started.
+        to have started. A row stored before that was recorded does not say,
+        and is retried: asking for retries is the caller's choice.
 
         Either tag marks an error. A failure can carry a type and an empty
         message, and it is no less a failure for that.
