@@ -5,9 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push to a pull request makes the older run's answer moot. Pushes to
+# main each keep their own run: which commit broke it is the question there.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
@@ -39,3 +46,21 @@ jobs:
             --command "python examples/random_search.py" \
             --budget 0.002 --lab runs/ci-local
           uv run reef-eval report --lab runs/ci-local
+
+  # The same suite with Harbor installed. Without it every Harbor-dependent
+  # test skips: the HarborExecutor mapping (the path real runs take), the
+  # example harness adapters, and the check that each committed task.toml
+  # is a valid stock Harbor task. No containers are started; the oracle
+  # gate that does start them is e2e.yml.
+  test-harbor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Install with Harbor
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev,harbor]"   # the pin lives in pyproject.toml
+      - name: Test (Harbor-dependent tests included)
+        run: uv run pytest tests/ -q -rs
