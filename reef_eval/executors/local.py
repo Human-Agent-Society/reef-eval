@@ -116,7 +116,10 @@ def _run_local(
 ) -> EpisodeResult:
     """One local episode, start to finish: judge up, command run, final grade.
 
-    Everything it starts is gone when it returns, however it returns.
+    The judge and the command are gone when it returns, however it returns.
+    What is not covered is a program that ``score.py`` itself started and was
+    still waiting for when the run was cancelled: only the judge knew of it,
+    so it has to end by itself.
     """
     data_dir = workdir / "judge_data"
     judge, judge_url, verifier_url = _start_judge(
