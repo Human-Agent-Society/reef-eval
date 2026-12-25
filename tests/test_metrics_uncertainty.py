@@ -159,3 +159,9 @@ def test_grouping_by_a_column_named_like_a_result_is_refused(name):
     df = pd.DataFrame({name: ["x", "y"], "reward": [0.0, 1.0]})
     with pytest.raises(ValueError, match="Rename"):
         metrics.mean_stderr(df, by=[name])
+
+
+def test_grouping_by_a_bare_name_says_to_use_a_list():
+    df = pd.DataFrame({"model": ["m"], "reward": [1.0]})
+    with pytest.raises(TypeError, match=r"by=\['model'\]"):
+        metrics.mean_stderr(df, by="model")
