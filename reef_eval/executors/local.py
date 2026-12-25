@@ -86,12 +86,22 @@ class LocalExecutor:
             **spec.agent.get("env", {}),
         }
         # Cancelling this coroutine (Ctrl-C) does not stop its thread, so the
-        # thread is told: it still has a command and a judge to stop.
+        # thread is told, and waited for: it still has a command and a judge
+        # to stop, and a retry must not start beside them.
         stop = threading.Event()
-        try:
-            return await asyncio.to_thread(
+        episode = asyncio.ensure_future(
+            asyncio.to_thread(
                 _run_local, judge_dir, workdir, command, env, float(budget), stop
             )
+        )
+        try:
+            return await asyncio.shield(episode)
+        except asyncio.CancelledError:
+            stop.set()
+            await asyncio.wait([episode])
+            if not episode.cancelled():
+                episode.exception()  # retrieved, so asyncio does not log it
+            raise
         finally:
             stop.set()
 
