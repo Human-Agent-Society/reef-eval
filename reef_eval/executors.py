@@ -155,6 +155,8 @@ class HarborExecutor:
             trace=trace,
             error=error,
             error_type=error_type,
+            # A trial with steps times the agent on each step instead.
+            agent_started=bool(result.agent_execution or result.step_results),
             usage=_harbor_usage(result.agent_result, len(trace)),
             agent_exit_code=_agent_exit_code(trial.paths.trial_dir),
         )

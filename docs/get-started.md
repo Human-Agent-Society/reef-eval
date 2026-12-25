@@ -185,7 +185,8 @@ anything between runs.
 
 A recorded failure counts as recorded. An episode whose trial raised
 stores a row carrying an `error` tag (and, from Harbor, an `error_type`
-naming the exception), and a later call skips it like any
+naming the exception and `agent_started` if the agent had got that far),
+and a later call skips it like any
 other row. A crash that killed the process mid-episode stores nothing,
 so that episode runs again from the start.
 

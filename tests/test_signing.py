@@ -279,6 +279,8 @@ async def test_each_episode_gets_its_own_key_and_its_own_compose_file(
                 exception_info=None,
                 trial_uri=self.paths.trial_dir.as_uri(),
                 agent_result=None,
+                agent_execution=object(),
+                step_results=None,
             )
 
     monkeypatch.setattr(harbor_trial, "Trial", FakeTrial)
@@ -307,6 +309,47 @@ async def test_the_kind_of_failure_is_on_the_row(tmp_path):
 
     row = await Lab(tmp_path / "lab", executor=Broken()).run("t/a", {"name": "nop"})
     assert (row.tags["error"], row.tags["error_type"]) == ("no", UNTRUSTED)
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["build failed", "agent ran"])
+async def test_a_failed_trial_says_whether_the_agent_had_started(
+    tmp_path, monkeypatch, started
+):
+    """Harbor raises the same RuntimeError for an image that will not build
+    and for a container the agent killed. Only the second is about the agent."""
+    pytest.importorskip("harbor")
+    from harbor.trial import trial as harbor_trial
+
+    from reef_eval import Lab
+    from reef_eval.executors import HarborExecutor
+
+    class FailedTrial:
+        paths = SimpleNamespace(trial_dir=tmp_path)
+
+        @classmethod
+        async def create(cls, config):
+            return cls()
+
+        async def run(self):
+            return SimpleNamespace(
+                verifier_result=None,
+                exception_info=SimpleNamespace(
+                    exception_message="docker compose failed",
+                    exception_type="RuntimeError",
+                ),
+                trial_uri=tmp_path.as_uri(),
+                agent_result=None,
+                agent_execution=object() if started else None,
+                step_results=None,
+            )
+
+    monkeypatch.setattr(harbor_trial, "Trial", FailedTrial)
+    lab = Lab(tmp_path / "lab", executor=HarborExecutor(tmp_path / "trials"))
+    row = await lab.run(str(TEMPLATE), {"name": "oracle"})
+
+    assert row.rewards == {}
+    assert row.tags["error_type"] == "RuntimeError"
+    assert row.tags.get("agent_started", False) is started
 
 
 # ------------------------------------------------------ the judge's side
