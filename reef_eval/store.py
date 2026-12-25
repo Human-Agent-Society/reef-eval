@@ -32,9 +32,9 @@ CREATE TABLE IF NOT EXISTS results (
     uri        TEXT,
     created_at REAL NOT NULL
 );
--- reef-eval's own reads go through the primary key or load the whole table into
--- pandas, so these indexes are for querying results.sqlite directly, which
--- the data model treats as a supported way to audit a run.
+-- df(kind) reads through the first of these. The rest are for querying
+-- results.sqlite directly, which the data model treats as a supported way to
+-- audit a run.
 CREATE INDEX IF NOT EXISTS idx_results_kind ON results (kind);
 CREATE INDEX IF NOT EXISTS idx_results_task ON results (task);
 """
@@ -199,8 +199,8 @@ class Store:
           ``uri``, ``created_at``) becomes ``tag_<name>``;
         - a reward named like a base or tag column becomes ``reward_<name>``.
         """
-        # Filter in SQL: a store is mostly trace rows, and loading them all to
-        # keep the episode rows costs the JSON decode of every one of them.
+        # Filter in SQL: a store is mostly trace rows, and the episode rows
+        # are not worth loading every one of those for.
         query = "SELECT * FROM results"
         params: tuple[str, ...] = ()
         if kind is not None:
