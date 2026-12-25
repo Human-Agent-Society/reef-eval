@@ -1,0 +1,191 @@
+"""The Harbor executor: the benchmark run (containers, judge sidecar,
+verifier). Harbor itself is imported lazily, so the rest of reef-eval works
+without it."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from reef_eval.executors.base import SetupError
+from reef_eval.submissions import load_trace
+from reef_eval.types import EpisodeResult, EpisodeSpec
+
+STATE_TARGET = "/reef_eval/state"
+"""Where a stream's state directory appears inside the agent's container."""
+
+
+def apply_state_mount(
+    agent: dict[str, Any], overrides: dict[str, Any], state_dir: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Add a stream's state directory to Harbor trial config.
+
+    Mounts *state_dir* into the agent's container at :data:`STATE_TARGET`
+    and sets ``$REEF_EVAL_STATE_DIR`` both at container startup and through the
+    agent adapter. Existing mounts and env entries are preserved.
+    """
+    mount = {"type": "bind", "source": state_dir, "target": STATE_TARGET}
+    env_cfg = dict(overrides.get("environment") or {})
+    env_cfg["mounts"] = [*(env_cfg.get("mounts") or []), mount]
+    env_cfg["env"] = {"REEF_EVAL_STATE_DIR": STATE_TARGET, **(env_cfg.get("env") or {})}
+    agent = dict(agent)
+    agent["env"] = {"REEF_EVAL_STATE_DIR": STATE_TARGET, **agent.get("env", {})}
+    return agent, {**overrides, "environment": env_cfg}
+
+
+class HarborExecutor:
+    """Runs episodes as Harbor trials.
+
+    ``trials_dir`` is where Harbor writes trial directories (one per episode);
+    each stored row's ``uri`` points into it. ``agent`` dicts use Harbor's
+    ``AgentConfig`` field names verbatim; ``spec.overrides`` maps onto
+    ``TrialConfig`` fields (e.g. ``{"verifier": {"disable": True}}`` or
+    ``{"timeout_multiplier": 2.0}``).
+    """
+
+    def __init__(self, trials_dir: Path | str):
+        self.trials_dir = Path(trials_dir)
+
+    async def execute(self, spec: EpisodeSpec) -> EpisodeResult:
+        # Lazy import: Harbor's dependency tree is heavy and optional.
+        from harbor.models.trial.config import TaskConfig, TrialConfig
+        from harbor.trial.trial import Trial
+
+        missing = _unset_compose_vars(Path(spec.task))
+        if missing:
+            # Raised, not recorded: a row would be skipped on every later run,
+            # including the one made after setting the variables.
+            raise SetupError(
+                f"{spec.task} needs {', '.join(missing)}, which nothing "
+                "provides. Its docker-compose.yaml builds mount paths from "
+                "them, and Compose reads an unset variable as an empty "
+                "string, so the task would run and score 0 with nothing to "
+                "show for it. Set them in the environment or in an .env "
+                "beside the compose file, then run again; the benchmark's "
+                "README says which, and for frontier-cs `python fetch.py "
+                "--problems <id>` does it for you."
+            )
+
+        task_field = (
+            {"path": Path(spec.task)}
+            if Path(spec.task).exists()
+            else {"name": spec.task}
+        )
+        agent, overrides = dict(spec.agent), dict(spec.overrides)
+        state_dir = overrides.pop("state_dir", None)
+        if state_dir:
+            Path(state_dir).mkdir(parents=True, exist_ok=True)
+            agent, overrides = apply_state_mount(agent, overrides, str(state_dir))
+        config = TrialConfig.model_validate(
+            {
+                "task": TaskConfig.model_validate(task_field).model_dump(),
+                "trials_dir": self.trials_dir,
+                "agent": agent,
+                **overrides,
+            }
+        )
+
+        trial = await Trial.create(config)
+        result = await trial.run()
+
+        rewards = result.verifier_result.rewards if result.verifier_result else {}
+        failure = result.exception_info
+        error = failure.exception_message if failure is not None else None
+        error_type = failure.exception_type if failure is not None else None
+        trace = tuple(load_trace(trial.paths.trial_dir))
+        return EpisodeResult(
+            rewards=dict(rewards),
+            uri=result.trial_uri,
+            trace=trace,
+            error=error,
+            error_type=error_type,
+            usage=_harbor_usage(result.agent_result, len(trace)),
+            agent_exit_code=_agent_exit_code(trial.paths.trial_dir),
+        )
+
+
+def _unset_compose_vars(task_dir: Path) -> list[str]:
+    """Compose variables the task needs that nothing is going to supply.
+
+    Harbor fills in its own set and the rest have to come from the
+    environment. An unset one is not an error to Compose: it substitutes an
+    empty string, the mount quietly points somewhere else, and the run ends
+    at a score of 0 that reads like the agent's fault.
+    """
+    compose = task_dir / "environment" / "docker-compose.yaml"
+    if not compose.is_file():
+        return []
+    try:
+        from harbor.environments.docker.compose_env import ComposeInfraEnvVars
+
+        provided = {name.upper() for name in ComposeInfraEnvVars.model_fields}
+    except ImportError:  # pragma: no cover - harbor is optional
+        provided = set()
+    provided |= set(os.environ) | _dotenv_names(compose.parent)
+    # Compose reads "$$" as a literal "$". Match it first, so "$${NAME}" names
+    # no variable; the empty match it leaves is dropped. "${NAME}" and the
+    # required forms "${NAME?err}" and "${NAME:?err}" need NAME. The "-", ":-",
+    # "+" and ":+" forms give a value when NAME is unset.
+    referenced = set(
+        re.findall(r"\$\$|\$\{([A-Z_][A-Z0-9_]*)(?:\}|:?\?)", compose.read_text())
+    ) - {""}
+    return sorted(referenced - provided)
+
+
+def _dotenv_names(environment_dir: Path) -> set[str]:
+    """Names an ``.env`` beside the compose file defines.
+
+    Harbor points Compose at this directory, and Compose reads a ``.env``
+    there, so a variable set in one is as good as an exported one and the
+    check has to look in the same places Compose does.
+    """
+    dotenv = environment_dir / ".env"
+    if not dotenv.is_file():
+        return set()
+    names = set()
+    for line in dotenv.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            names.add(line.split("=", 1)[0].strip())
+    return names
+
+
+def _agent_exit_code(trial_dir: Path) -> int | None:
+    """The agent's exit status, when Harbor recorded a non-zero one.
+
+    Harbor writes ``agent/exit-code.txt`` only on a non-zero exit, and its
+    trial result carries no other sign of it, so an agent that died leaves a
+    perfectly ordinary row unless this is read back.
+    """
+    path = trial_dir / "agent" / "exit-code.txt"
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _harbor_usage(agent_result: Any, n_submissions: int) -> dict[str, float]:
+    """Pull the harness's own token accounting off Harbor's AgentContext.
+
+    These numbers come from each adapter parsing its harness's usage report
+    (claude-code, codex, or qwen trajectories), so they are the counts the
+    harness reported for itself. Absent fields are omitted.
+    """
+    usage: dict[str, float] = {"n_submissions": float(n_submissions)}
+    if agent_result is None:
+        return usage
+    fields = {
+        "n_input_tokens": "n_input_tokens",
+        "n_output_tokens": "n_output_tokens",
+        "n_cache_tokens": "n_cache_tokens",
+    }
+    for out_key, attr in fields.items():
+        value = getattr(agent_result, attr, None)
+        if value:
+            usage[out_key] = float(value)
+    tok = usage.get("n_input_tokens", 0) + usage.get("n_output_tokens", 0)
+    if tok:
+        usage["n_total_tokens"] = tok
+    return usage

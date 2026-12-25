@@ -165,7 +165,7 @@ def test_no_warning_for_time_and_token_budgets(tmp_path, caplog):
 
 
 def test_harbor_usage_from_agent_context():
-    from reef_eval.executors import _harbor_usage
+    from reef_eval.executors.harbor import _harbor_usage
 
     class Ctx:
         n_input_tokens = 1200
@@ -180,7 +180,7 @@ def test_harbor_usage_from_agent_context():
 
 
 def test_harbor_usage_handles_missing_context():
-    from reef_eval.executors import _harbor_usage
+    from reef_eval.executors.harbor import _harbor_usage
 
     assert _harbor_usage(None, n_submissions=3) == {"n_submissions": 3.0}
 
