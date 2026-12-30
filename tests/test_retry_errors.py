@@ -100,26 +100,29 @@ async def test_retry_errors_leaves_the_rest_of_a_sweep_alone(tmp_path):
     assert [r.rewards for r in rows] == [{"reward": 1.0}] * 3
 
 
-def test_the_cli_flag_reaches_the_lab(tmp_path, monkeypatch):
+def test_cli_retries_only_on_request(tmp_path, monkeypatch, capsys):
     from reef_eval import cli
 
-    seen = {}
-    real_lab = Lab
-
-    def spy(root, **kwargs):
-        seen.update(kwargs)
-        return real_lab(root, **kwargs)
-
-    monkeypatch.setattr("reef_eval.Lab", spy)
+    executor = Flaky()
+    monkeypatch.setattr("reef_eval.FakeExecutor", lambda: executor)
     task = tmp_path / "task"
     task.mkdir()
     (task / "task.toml").write_text('name = "t"\n')
 
-    base = ["run", str(task), "--agent", "oracle", "--fake", "--lab"]
-    cli.main([*base, str(tmp_path / "lab1")])
-    assert seen["retry_errors"] is False
-    cli.main([*base, str(tmp_path / "lab2"), "--retry-errors"])
-    assert seen["retry_errors"] is True
+    args = [
+        "run",
+        str(task),
+        "--agent",
+        "oracle",
+        "--fake",
+        "--lab",
+        str(tmp_path / "lab"),
+    ]
+    assert cli.main(args) == 1
+    assert cli.main(args) == 1
+    capsys.readouterr()
+    assert cli.main([*args, "--retry-errors"]) == 0
+    assert capsys.readouterr().err.count("retry ") == 1
 
     with pytest.raises(SystemExit):  # a stream's positions build on each other
         cli.main(["stream", str(task), "--agent", "oracle", "--fake", "--retry-errors"])

@@ -196,6 +196,8 @@ def _run_and_cancel(executor, spec, ready, gone):
                 assert not task.done(), task.exception() or task.result()
                 await asyncio.sleep(0.02)
         task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()  # repeated cancellation must still wait for cleanup
         cancelled = time.monotonic()
         with pytest.raises(asyncio.CancelledError):
             await task

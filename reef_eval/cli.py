@@ -178,15 +178,6 @@ def _exit_note(row: Row) -> str:
     return f"  (agent exited {code})" if code else ""
 
 
-def _enable_progress() -> None:
-    """Show the reef-eval logger's per-episode progress lines on stderr."""
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    logger = logging.getLogger("reef-eval")
-    logger.setLevel(logging.INFO)
-    logger.addHandler(handler)
-
-
 def _first_build_hint(args: argparse.Namespace) -> None:
     if not getattr(args, "fake", False) and not getattr(args, "local", False):
         print(
@@ -222,10 +213,19 @@ def _run_or_exit(episodes: Coroutine[Any, Any, list[Row]]) -> list[Row]:
     """
     from reef_eval.executors import SetupError
 
+    logger = logging.getLogger("reef-eval")
+    previous_level = logger.level
+    handler = logging.StreamHandler()
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
     try:
         return asyncio.run(episodes)
     except SetupError as error:
         raise SystemExit(f"error: {error}") from error
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+        handler.close()
 
 
 # ------------------------------------------------------------------ commands
@@ -296,7 +296,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     base_tags = _parse_pairs(args.tag)
     budget = _build_budget(args)
 
-    _enable_progress()
     _first_build_hint(args)
     lab = _make_lab(args)
 
@@ -339,7 +338,6 @@ def cmd_stream(args: argparse.Namespace) -> int:
 
     from reef_eval import Stream
 
-    _enable_progress()
     _first_build_hint(args)
     stream = Stream(name, targets)
     lab = _make_lab(args)

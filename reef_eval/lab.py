@@ -117,6 +117,10 @@ class Lab:
         key = key or self._default_key(spec, tags)
 
         existing = self.store.get(key)
+        if existing is not None and existing.kind != "episode":
+            raise ValueError(
+                f"episode key {key!r} already belongs to a {existing.kind} row"
+            )
         retrying = existing is not None and self._should_retry(existing)
         if existing is not None and not retrying:
             logger.info("skip %s (already recorded)", key)

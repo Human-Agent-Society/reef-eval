@@ -100,7 +100,13 @@ class HarborExecutor:
             result = await trial.run()
 
         rewards = result.verifier_result.rewards if result.verifier_result else {}
-        failure = result.exception_info
+        # Harbor creates each step before setup. A failed setup has a
+        # step exception but no agent execution timing.
+        steps = result.step_results or []
+        failure = result.exception_info or next(
+            (step.exception_info for step in steps if step.exception_info is not None),
+            None,
+        )
         error = failure.exception_message if failure is not None else None
         error_type = failure.exception_type if failure is not None else None
         trace: tuple[TracePoint, ...]
@@ -123,7 +129,8 @@ class HarborExecutor:
             trace=trace,
             error=error,
             error_type=error_type,
-            agent_started=bool(result.agent_execution or result.step_results),
+            agent_started=result.agent_execution is not None
+            or any(step.agent_execution is not None for step in steps),
             usage=_harbor_usage(result.agent_result, len(trace)),
             agent_exit_code=_agent_exit_code(trial.paths.trial_dir),
         )

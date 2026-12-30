@@ -120,9 +120,12 @@ async def test_editing_history_invalidates_the_suffix(tmp_path):
     assert len(executor.calls) == 3 + 2
     assert [r.rewards["reward"] for r in rows] == [1.0, 2.0, 3.0]
     snapshots = Stream("s1", ["tasks/a"]).state_root(lab, AGENT) / "snapshots"
-    # Position 2 now has two snapshots, one per history; take the new one.
-    latest = max(snapshots.glob("002-*"), key=lambda p: p.stat().st_mtime)
-    assert memory_lines(latest) == ["tasks/a", "tasks/X", "tasks/c"]
+    # copytree preserves directory timestamps. Both histories should
+    # survive, regardless of which snapshot has the later mtime.
+    assert sorted(memory_lines(p) for p in snapshots.glob("002-*")) == [
+        ["tasks/a", "tasks/X", "tasks/c"],
+        ["tasks/a", "tasks/b", "tasks/c"],
+    ]
 
 
 async def test_distinct_agents_get_distinct_state_and_keys(tmp_path):

@@ -98,7 +98,10 @@ class LocalExecutor:
             return await asyncio.shield(episode)
         except asyncio.CancelledError:
             stop.set()
-            await asyncio.wait([episode])
+            # A second cancellation must not let a retry race the worker.
+            while not episode.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait([episode])
             if not episode.cancelled():
                 episode.exception()  # retrieved, so asyncio does not log it
             raise

@@ -80,3 +80,16 @@ async def test_running_one_key_leaves_an_episode_named_after_it_alone(tmp_path):
 
     lab.store.delete_episode("run1")
     assert sorted(lab.df()["key"]) == ["run1#retry", "run1#retry#t0"]
+
+
+async def test_trace_key_is_not_a_cached_episode(tmp_path):
+    lab = Lab(
+        tmp_path,
+        executor=FakeExecutor(
+            score=lambda spec: {"reward": 1.0},
+            trace=lambda spec: [TracePoint(t=0.0, score=0.5)],
+        ),
+    )
+    await lab.run("tasks/demo", {}, key="run")
+    with pytest.raises(ValueError, match="trace"):
+        await lab.run("tasks/demo", {}, key="run#t0")

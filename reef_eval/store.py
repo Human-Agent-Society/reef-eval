@@ -1,4 +1,4 @@
-"""The results store: one append-only SQLite table, viewed as a DataFrame.
+"""The results store: one SQLite table, viewed as a DataFrame.
 
 Design rules (see docs/design.md):
 
@@ -43,7 +43,7 @@ CREATE INDEX IF NOT EXISTS idx_results_task ON results (task);
 
 
 class Store:
-    """Append-only SQLite store, safe for use from one asyncio process."""
+    """SQLite store, safe for use from one asyncio process."""
 
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -161,7 +161,7 @@ class Store:
         with self._lock:
             try:
                 count = self._conn.execute(
-                    "DELETE FROM results WHERE key = ?", (key,)
+                    "DELETE FROM results WHERE key = ? AND kind = 'episode'", (key,)
                 ).rowcount
                 count += self._delete_traces(key)
                 self._conn.commit()
@@ -180,12 +180,15 @@ class Store:
         with its traces.
         """
         prefix = f"{key}#t"
+        # SQLite text length and GLOB stop at NUL. Slice the UTF-8 bytes
+        # first and require the entire suffix to consist of ASCII digits.
+        start = len(prefix.encode()) + 1
         return self._conn.execute(
             "DELETE FROM results WHERE kind = 'trace'"
-            " AND key >= ? AND key < ?"  # the index narrows it to the prefix
-            " AND length(key) > ?"
-            " AND substr(key, ?) NOT GLOB '*[^0-9]*'",  # the rest is an index
-            (prefix, f"{key}#u", len(prefix), len(prefix) + 1),
+            " AND key > ? AND key < ?"
+            " AND instr(substr(CAST(key AS BLOB), ?), x'00') = 0"
+            " AND CAST(substr(CAST(key AS BLOB), ?) AS TEXT) NOT GLOB '*[^0-9]*'",
+            (prefix, f"{key}#u", start, start),
         ).rowcount
 
     def _delete_prefix(self, key_prefix: str) -> int:
@@ -198,8 +201,8 @@ class Store:
         last = ord(key_prefix[-1])
         if last >= 0x10FFFF:  # no next character: compare the prefix itself
             cur = self._conn.execute(
-                "DELETE FROM results WHERE substr(key, 1, ?) = ?",
-                (len(key_prefix), key_prefix),
+                "DELETE FROM results WHERE instr(key, ?) = 1",
+                (key_prefix,),
             )
         else:
             # U+D800..U+DFFF are surrogates, which are not characters and

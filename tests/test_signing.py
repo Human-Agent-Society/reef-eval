@@ -307,9 +307,10 @@ async def test_the_kind_of_failure_is_on_the_row(tmp_path):
     assert (row.tags["error"], row.tags["error_type"]) == ("no", UNTRUSTED)
 
 
+@pytest.mark.parametrize("multi_step", [False, True])
 @pytest.mark.parametrize("started", [False, True], ids=["build failed", "agent ran"])
 async def test_a_failed_trial_says_whether_the_agent_had_started(
-    tmp_path, monkeypatch, started
+    tmp_path, monkeypatch, started, multi_step
 ):
     """Harbor raises the same RuntimeError for an image that will not build
     and for a container the agent killed. Only the second is about the agent."""
@@ -327,16 +328,19 @@ async def test_a_failed_trial_says_whether_the_agent_had_started(
             return cls()
 
         async def run(self):
+            failure = SimpleNamespace(
+                exception_message="docker compose failed",
+                exception_type="RuntimeError",
+            )
+            execution = object() if started else None
+            step = SimpleNamespace(exception_info=failure, agent_execution=execution)
             return SimpleNamespace(
                 verifier_result=None,
-                exception_info=SimpleNamespace(
-                    exception_message="docker compose failed",
-                    exception_type="RuntimeError",
-                ),
+                exception_info=None if multi_step else failure,
                 trial_uri=tmp_path.as_uri(),
                 agent_result=None,
-                agent_execution=object() if started else None,
-                step_results=None,
+                agent_execution=None if multi_step else execution,
+                step_results=[step] if multi_step else None,
             )
 
     monkeypatch.setattr(harbor_trial, "Trial", FailedTrial)

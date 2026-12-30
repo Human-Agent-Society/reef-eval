@@ -10,7 +10,7 @@ episode (the anytime curve of judge-scored submissions); streams measure
 what carries into later tasks (a :class:`Stream` of episodes under one
 carried agent state).
 
-:class:`Lab` runs episodes into an append-only results store,
+:class:`Lab` runs episodes into a SQLite results store,
 :class:`Stream` sequences them with carried state, and
 :mod:`reef_eval.metrics` turns the store into curves.
 """

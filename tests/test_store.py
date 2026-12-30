@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from reef_eval.store import Store
@@ -31,7 +33,6 @@ def test_put_get_roundtrip(store):
 
 
 def test_duplicate_key_is_loud(store):
-    import sqlite3
 
     store.put(row())
     assert store.get("k1") is not None
@@ -123,7 +124,7 @@ def test_a_failed_put_many_keeps_what_it_would_have_cleared(store):
     assert store.get("e1#t0") is not None
 
 
-@pytest.mark.parametrize("last", ["\ud7ff", "\U0010ffff", "#"])
+@pytest.mark.parametrize("last", ["\ud7ff", "\U0010ffff", "\0\U0010ffff", "#"])
 def test_delete_prefix_at_the_edges_of_unicode(store, last):
     """The upper end of the key range is the prefix with its last character
     bumped, which has no meaning after U+10FFFF and lands on a surrogate
@@ -137,24 +138,24 @@ def test_delete_prefix_at_the_edges_of_unicode(store, last):
     assert store.get("f") is not None
 
 
+class FailingCommit:
+    def __init__(self, conn):
+        self._conn = conn
+        self.fail = True
+
+    def commit(self):
+        if self.fail:
+            raise sqlite3.OperationalError("database is locked")
+        self._conn.commit()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 def test_a_failed_commit_leaves_nothing_pending(store):
     """A commit can fail after the inserts succeeded. The batch must not stay
     on the connection, where get() would see it and the next write would
     commit it."""
-    import sqlite3
-
-    class FailingCommit:
-        def __init__(self, conn):
-            self._conn = conn
-            self.fail = True
-
-        def commit(self):
-            if self.fail:
-                raise sqlite3.OperationalError("database is locked")
-            self._conn.commit()
-
-        def __getattr__(self, name):
-            return getattr(self._conn, name)
 
     store._conn = FailingCommit(store._conn)
     with pytest.raises(sqlite3.OperationalError, match="locked"):
@@ -167,20 +168,6 @@ def test_a_failed_commit_leaves_nothing_pending(store):
 
 
 def test_a_failed_delete_leaves_nothing_pending(store):
-    import sqlite3
-
-    class FailingCommit:
-        def __init__(self, conn):
-            self._conn = conn
-            self.fail = True
-
-        def commit(self):
-            if self.fail:
-                raise sqlite3.OperationalError("database is locked")
-            self._conn.commit()
-
-        def __getattr__(self, name):
-            return getattr(self._conn, name)
 
     store.put(row(key="e1#t0", kind="trace"))
     store._conn = FailingCommit(store._conn)
@@ -241,3 +228,19 @@ def test_rewriting_an_episode_clears_only_its_own_stale_traces(store):
         "run1#retry#t0",
         "run1#t0",
     ]
+
+
+def test_delete_episode_spares_another_episodes_trace(store):
+    store.put(row(key="run#t0", kind="trace"))
+    assert store.delete_episode("run#t0") == 0
+    assert store.get("run#t0") is not None
+
+
+def test_delete_episode_matches_the_full_key_including_nul(store):
+    key = "雪\0run"
+    store.put(row(key=key))
+    store.put(row(key=key + "#t0", kind="trace"))
+    neighbour = key + "#t0\0other"
+    store.put(row(key=neighbour, kind="trace"))
+    assert store.delete_episode(key) == 2
+    assert store.get(neighbour) is not None
