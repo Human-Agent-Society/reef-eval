@@ -3,7 +3,7 @@
 import pytest
 
 from reef_eval import Lab
-from reef_eval.types import EpisodeResult, TracePoint
+from reef_eval.types import EpisodeResult, Row, TracePoint
 
 
 class Flaky:
@@ -145,3 +145,67 @@ async def test_a_failure_with_a_type_and_no_message_is_still_a_failure(tmp_path)
 
     assert executor.calls == 2
     assert row.rewards == {"reward": 1.0}
+
+
+async def test_stored_error_type_is_retryable(tmp_path):
+    row = await _run_after(tmp_path, {"error_type": "TimeoutError"})
+    assert row.rewards == {"reward": 1.0}
+
+
+async def test_an_agent_cannot_earn_a_retry_by_spoiling_its_result(tmp_path):
+    """Once the agent has started, it may be why there is no score: a deleted
+    reward file, a rewritten reply, a container it killed. Running that again
+    would give a bad run another chance, and drop the row that shows it."""
+    tags = {"error": "no reward file", "agent_started": True}
+    row = await _run_after(tmp_path, tags)
+    assert row.rewards == {}
+    assert row.tags == tags
+
+
+async def _run_after(tmp_path, tags) -> Row:
+    """The episode, asked for again with *tags* stored from its first run."""
+    lab = Lab(tmp_path / "lab", executor=Flaky(), retry_errors=True)
+    lab.store.put(Row(key="ep", kind="episode", task="t/a", tags=tags, rewards={}))
+    lab.executor.calls.append("t/a")  # that was the first attempt
+    return await lab.run("t/a", {"name": "nop"}, key="ep")
+
+
+async def test_interrupted_retry_preserves_failure_and_trace(tmp_path):
+    class Interrupted:
+        async def execute(self, spec):
+            raise RuntimeError("interrupted")
+
+    lab = Lab(tmp_path, executor=Interrupted(), retry_errors=True)
+    old = Row("ep", "episode", "t", {"error": "build"}, {})
+    trace = Row("ep#t0", "trace", "t", {}, {"score": 0.2})
+    lab.store.put_many([old, trace])
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await lab.run("t", {}, key="ep")
+    assert lab.store.get("ep") == old
+    assert lab.store.get("ep#t0") == trace
+
+
+async def test_stale_retry_cannot_overwrite_a_completed_episode(tmp_path):
+    import sqlite3
+
+    winner = Row("ep", "episode", "t", {}, {"reward": 1.0})
+
+    class Racing:
+        async def execute(self, spec):
+            other = Lab(tmp_path).store
+            other.delete_episode("ep")
+            other.put(winner)
+            return EpisodeResult(rewards={"reward": 0.2})
+
+    lab = Lab(tmp_path, executor=Racing(), retry_errors=True)
+    lab.store.put(Row("ep", "episode", "t", {"error": "build"}, {}))
+    with pytest.raises(sqlite3.IntegrityError, match="changed during retry"):
+        await lab.run("t", {}, key="ep")
+    assert lab.store.get("ep") == winner
+
+
+def test_cli_counts_type_only_errors_even_with_a_reward():
+    from reef_eval.cli import _report_rows
+
+    row = Row("ep", "episode", "t", {"error_type": "TimeoutError"}, {"reward": 0.2})
+    assert _report_rows([row], "lab") == 1

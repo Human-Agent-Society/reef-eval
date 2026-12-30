@@ -70,6 +70,10 @@ class EpisodeResult:
     ``EnvironmentStartTimeoutError``), so failures can be counted and
     filtered by kind instead of by reading messages.
 
+    ``agent_started`` says whether the agent had started when the episode
+    failed, when the executor knows. A failure before that says nothing
+    about the agent; one after it may be the agent's doing.
+
     ``usage`` is what the episode actually spent, the measured side of a
     budget: ``n_input_tokens``, ``n_output_tokens``, ``n_cache_tokens``
     (the counts the agent adapter reads off the harness's own accounting),
@@ -85,6 +89,7 @@ class EpisodeResult:
     usage: Usage = field(default_factory=dict)
     agent_exit_code: int | None = None
     error_type: str | None = None
+    agent_started: bool | None = None
 
 
 @dataclass(frozen=True)

@@ -154,7 +154,7 @@ def _report_rows(rows: list[Row], lab: str, position: bool = False) -> int:
     """
     failures = 0
     for row in rows:
-        error = row.tags.get("error")
+        error = row.tags.get("error") or row.tags.get("error_type")
         ok = row.rewards.get("reward") is not None and not error
         failures += not ok
         where = f"[{row.tags.get('position'):>3}] " if position else ""
@@ -481,8 +481,9 @@ def main(argv: list[str] | None = None) -> int:
         "--retry-errors",
         action="store_true",
         help="run again any episode whose stored row has an error and no "
-        "reward (a failed build, a judge that never started); by default a "
-        "recorded failure is skipped like any other result",
+        "reward (a failed build, a judge that never started), unless the "
+        "agent had already started; by default a recorded failure is skipped like "
+        "any other result",
     )
     p_run.set_defaults(func=cmd_run)
 

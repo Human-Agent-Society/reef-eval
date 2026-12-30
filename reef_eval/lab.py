@@ -48,7 +48,10 @@ class Lab:
         up). By default such a row is a result like any other and is
         skipped. An episode that has a reward is never run again, error or
         not: being stopped at the deadline records an error too, and that
-        is a normal ending.
+        is a normal ending. Neither is a failure recorded after the agent
+        had started (the ``agent_started`` tag): the agent may be why nothing
+        was scored, and one that spoils a bad result would get another
+        attempt. :meth:`reef_eval.store.Store.delete_episode` still allows it.
         """
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -142,10 +145,6 @@ class Lab:
             async with self._semaphore:
                 if retrying:
                     logger.info("retry %s (stored an error and no reward)", key)
-                    # Gone before the new attempt starts: if that attempt
-                    # dies with the process, the episode is simply not
-                    # recorded, as for any crash.
-                    self.store.delete_episode(key)
                 else:
                     logger.info("run %s", key)
                 result = await self.executor.execute(spec)
@@ -175,6 +174,11 @@ class Lab:
                     **({"error": result.error} if result.error else {}),
                     **({"error_type": result.error_type} if result.error_type else {}),
                     **(
+                        {"agent_started": True}
+                        if result.agent_started and (result.error or result.error_type)
+                        else {}
+                    ),
+                    **(
                         {"agent_exit_code": result.agent_exit_code}
                         if result.agent_exit_code
                         else {}
@@ -187,7 +191,11 @@ class Lab:
             # row land together or not at all. Trace rows a crashed run left
             # behind (stores written before this was atomic) are cleared in
             # the same step, so the trace is never double-recorded.
-            self.store.put_many([*trace_rows, row], clear_traces_of=key)
+            self.store.put_many(
+                [*trace_rows, row],
+                clear_traces_of=key,
+                replace_episode=existing if retrying else None,
+            )
             logger.info("done %s: %s", key, row.rewards or result.error or "no reward")
             in_flight.set_result(row)
             return row
@@ -254,13 +262,21 @@ class Lab:
 
     def _should_retry(self, row: Row) -> bool:
         """Whether a stored row is a failure this Lab was asked to run again:
-        it recorded an error and nothing was scored.
+        it recorded an error, nothing was scored, and the agent is not known
+        to have started. A row stored before that was recorded does not say,
+        and is retried: asking for retries is the caller's choice.
 
         Either tag marks an error. A failure can carry a type and an empty
         message, and it is no less a failure for that.
         """
         failed = "error" in row.tags or "error_type" in row.tags
-        return self.retry_errors and failed and not row.rewards
+        unscored = failed and not row.rewards
+        return (
+            row.kind == "episode"
+            and self.retry_errors
+            and unscored
+            and not row.tags.get("agent_started")
+        )
 
     def _warn_if_no_judge(self, task: str, budget: Budget) -> None:
         """Warn when a submission cap is set on a task that has no judge.

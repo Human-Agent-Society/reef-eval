@@ -60,7 +60,11 @@ class Store:
         self.put_many([row])
 
     def put_many(
-        self, rows: Iterable[Row], *, clear_traces_of: str | None = None
+        self,
+        rows: Iterable[Row],
+        *,
+        clear_traces_of: str | None = None,
+        replace_episode: Row | None = None,
     ) -> None:
         """Insert *rows* in one transaction: all of them land, or none do.
 
@@ -68,7 +72,9 @@ class Store:
         together means a crash can never leave half an episode behind. It is
         also one commit instead of one per row. ``clear_traces_of`` first
         removes the trace rows of the episode with that key, in the same
-        transaction. Raises on a duplicate key, storing nothing.
+        transaction. A retry can supply the exact old row as
+        ``replace_episode``. If another writer changed it, the retry fails
+        without touching the newer result. Other duplicate keys still raise.
         """
         params = [
             (
@@ -84,6 +90,18 @@ class Store:
         ]
         with self._lock:
             try:
+                if replace_episode is not None:
+                    key = replace_episode.key
+                    if (
+                        replace_episode.kind != "episode"
+                        or key != clear_traces_of
+                        or not any(r[0] == key and r[1] == "episode" for r in params)
+                    ):
+                        raise ValueError("a retry must replace the same episode")
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    if self._get_unlocked(key) != replace_episode:
+                        raise sqlite3.IntegrityError("episode changed during retry")
+                    self._conn.execute("DELETE FROM results WHERE key = ?", (key,))
                 if clear_traces_of is not None:
                     self._delete_traces(clear_traces_of)
                 self._conn.executemany(
@@ -103,12 +121,15 @@ class Store:
 
     def get(self, key: str) -> Row | None:
         with self._lock:
-            cur = self._conn.execute(
-                "SELECT key, kind, task, tags, rewards, uri, created_at"
-                " FROM results WHERE key = ?",
-                (key,),
-            )
-            hit = cur.fetchone()
+            return self._get_unlocked(key)
+
+    def _get_unlocked(self, key: str) -> Row | None:
+        cur = self._conn.execute(
+            "SELECT key, kind, task, tags, rewards, uri, created_at"
+            " FROM results WHERE key = ?",
+            (key,),
+        )
+        hit = cur.fetchone()
         return self._to_row(hit) if hit else None
 
     def delete_prefix(self, key_prefix: str) -> int:
