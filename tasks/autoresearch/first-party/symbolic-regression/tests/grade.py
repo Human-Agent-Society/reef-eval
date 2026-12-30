@@ -11,12 +11,14 @@ the task has one, else the best session score), then writes:
 - ``/logs/verifier/reward.json``: ``{"reward": <float>}``
 - ``/logs/verifier/reason.txt``: the human-readable reason
 - ``/logs/verifier/submissions.jsonl``: one ``{"t", "score"}`` line per
-  submission; reef-eval ingests these as the trusted score-over-time curve.
+  submission;
+- ``/logs/verifier/judge_final.json``: the judge's reply, every field of it.
+  This is the one reef-eval trusts: it carries the judge's signature, and
+  this script runs where the agent ran, so anything else it writes could
+  have been rewritten by a process the agent left behind.
 
 If ``$VERIFIER_JUDGE_URL`` is set it is used directly; otherwise the
 verifier URL is derived from ``$JUDGE_URL`` by incrementing the port.
-Falls back to the agent port without a token for old judges that don't
-have the two-port separation.
 """
 
 import json
@@ -51,32 +53,31 @@ def finalize(judge_url: str) -> dict:
     verifier_url = _verifier_url(judge_url)
 
     token = _fetch_token(verifier_url)
-    if token:
-        try:
-            req = urllib.request.Request(
-                f"{verifier_url}/final",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                return json.loads(resp.read())
-        except Exception as e:
-            return {
-                "reward": 0.0,
-                "reason": f"judge unreachable: {e!r}",
-                "submissions": [],
-            }
-
-    # Fall back to the agent port (old judge without two-port separation)
+    if not token:
+        return {
+            "reward": 0.0,
+            "reason": f"judge unreachable: no verifier token from {verifier_url}",
+            "submissions": [],
+        }
     try:
-        with urllib.request.urlopen(f"{judge_url}/final", timeout=60) as resp:
+        req = urllib.request.Request(
+            f"{verifier_url}/final",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
             return json.loads(resp.read())
     except Exception as e:
-        return {"reward": 0.0, "reason": f"judge unreachable: {e!r}", "submissions": []}
+        return {
+            "reward": 0.0,
+            "reason": f"judge unreachable: {e!r}",
+            "submissions": [],
+        }
 
 
 if __name__ == "__main__":
     result = finalize(os.environ.get("JUDGE_URL", "http://judge:8082"))
     VERIFIER_DIR.mkdir(parents=True, exist_ok=True)
+    (VERIFIER_DIR / "judge_final.json").write_text(json.dumps(result))
     (VERIFIER_DIR / "reward.json").write_text(json.dumps({"reward": result["reward"]}))
     (VERIFIER_DIR / "reason.txt").write_text(result.get("reason") or "ok")
     with (VERIFIER_DIR / "submissions.jsonl").open("w") as f:

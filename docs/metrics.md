@@ -43,6 +43,18 @@ Streams, over episode rows tagged `stream` and `position` (see
 | `transfer(stream_df, baseline_df)` | `task`, `reward` in both | stream performance vs the same tasks run isolated |
 | `forgetting(df)` | `task`, `position`, `reward` | how much revisited tasks degraded |
 
+Uncertainty, over episode rows:
+
+| Function | Expects columns | Answers |
+|---|---|---|
+| `mean_stderr(df, by=…, cluster=…)` | `reward` (+ the cluster col) | a mean with its standard error; `cluster="task"` when a task was attempted more than once, so repeats do not narrow the error bar |
+| `paired_difference(a, b)` | `task`, `reward` in both | one run minus another on the tasks they share, with the standard error of the per-task differences |
+
+Report a mean with its error, and compare two runs with
+`paired_difference`, not by eye from two error bars: most of the spread in
+each run is tasks being easy or hard, which both runs share and which
+cancels task by task.
+
 Normalizers:
 
 | Function | Expects | Answers |

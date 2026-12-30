@@ -63,6 +63,12 @@ information leakage. The optional `final.py` holds hidden tests and runs
 once, on the best submission, when the verifier calls `GET /final`; that
 call locks the session, so an agent that calls it early ends its own run.
 
+The verifier itself runs in the agent's container, so what it writes there
+is not proof of anything: a process the agent left behind can rewrite it.
+The judge therefore signs its final result with a key made for that episode
+and shared with the judge's container only, and reef-eval records the signed
+result, not the file. See [authoring tasks](authoring-tasks.md).
+
 In streams the verifier grades each position, and tasks with hidden state
 reuse the judge pattern as a sidecar. The state directory the agent
 carries is the one surface it writes, and it feeds the agent's later runs

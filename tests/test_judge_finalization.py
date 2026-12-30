@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from reef_eval.executors import _start_judge as start_judge
+from reef_eval.executors.local import _start_judge as start_judge
 
 TEMPLATE = Path(__file__).parent.parent / "tasks" / "_template"
 JUDGE_SERVER = TEMPLATE / "environment" / "judge_server.py"

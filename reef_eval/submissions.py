@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from reef_eval.trialfiles import read_text
 from reef_eval.types import TracePoint
 
 SUBMISSIONS_LOG = "submissions.jsonl"
@@ -68,6 +69,7 @@ def load_trace(root: Path) -> list[TracePoint]:
     if log is None:
         return []
     try:
-        return parse_submissions(log.read_text())
+        # The verifier runs in the agent's container: see trialfiles.
+        return parse_submissions(read_text(log))
     except OSError:
         return []

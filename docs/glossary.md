@@ -34,7 +34,7 @@ Every term reef-eval uses, in one place. Terms link to the page that owns them.
 | Term | Meaning |
 |---|---|
 | Lab | A directory holding the results store; `Lab.run` executes one episode into it. See [get started](get-started.md#the-python-api). |
-| store | The append-only SQLite table behind a Lab. Two row kinds: `episode` and `trace`. |
+| store | The SQLite table behind a Lab. Two row kinds: `episode` and `trace`. |
 | tags | Free-form dimensions on every row (model, suite, budget, stream). Any key you pass becomes a column; metrics document the columns they expect. |
 | key | An episode's stable id, derived from (task, agent, tags, overrides) or passed explicitly. A key that already has a row is skipped, which is how re-running resumes. |
 

@@ -59,6 +59,6 @@ uv venv --python 3.12 && uv pip install -e ".[dev]"
 ```
 
 CI runs the tests, lint, and the offline examples on every PR. Harbor-
-dependent tests skip when Harbor isn't installed; if your change touches the
-Harbor mapping, install it locally (`uv pip install -e path/to/harbor`) and
-run `tests/test_harbor_integration.py`.
+dependent tests skip when Harbor isn't installed, so CI runs the suite a
+second time with it (`test-harbor`); to do the same locally,
+`uv pip install -e ".[dev,harbor]"`.
